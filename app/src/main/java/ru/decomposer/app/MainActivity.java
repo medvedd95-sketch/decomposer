@@ -113,6 +113,50 @@ public final class MainActivity extends Activity {
         sheetsConnection.onActivityResult(requestCode, resultCode, data);
     }
 
+    void chooseExportProject(java.util.function.Consumer<String> selected) {
+        String[] ids = projects.keySet().toArray(new String[0]);
+        if (ids.length == 0) {
+            new AlertDialog.Builder(this).setMessage("Сначала создай проект.")
+                .setPositiveButton("ОК", null).show();
+            return;
+        }
+        String[] names = projects.values().toArray(new String[0]);
+        new AlertDialog.Builder(this).setTitle("Что выгрузить в тестовую таблицу?")
+            .setItems(names, (dialog, index) -> selected.accept(ids[index]))
+            .setNegativeButton("Отмена", null).show();
+    }
+
+    JSONArray exportProjectRows(String projectId) throws org.json.JSONException {
+        String name = projects.get(projectId);
+        if (name == null) throw new IllegalArgumentException("Проект уже недоступен.");
+        JSONArray taskRows = new JSONArray();
+        List<Task> projectTasks = projectRoots(projectId);
+        for (int i = 0; i < projectTasks.size(); i++) {
+            Task root = projectTasks.get(i);
+            appendExportTask(taskRows, root, projectId, exportTaskId(projectId, root), "", i + 1);
+        }
+        return new JSONArray().put(new JSONArray().put(projectId).put(name)).put(taskRows);
+    }
+
+    private String exportTaskId(String projectId, Task task) {
+        return UUID.nameUUIDFromBytes((projectId + ":" + task.id)
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
+    private void appendExportTask(JSONArray rows, Task task, String projectId,
+                                  String treeId, String parentId, int order) {
+        String id = exportTaskId(projectId, task);
+        String status = finished(task) ? "Завершена" : task.paused ? "На паузе"
+            : task.working ? "В работе" : "Не начата";
+        rows.put(new JSONArray().put(id).put(treeId).put(parentId).put(task.name)
+            .put(task.comment).put(task.permanent ? "Постоянная" : "Обычная").put(status)
+            .put(order).put(percent(task)).put("").put("").put("").put(false).put("")
+            .put("Android: тест выгрузки").put(parentId.isEmpty() ? projectId : ""));
+        for (int i = 0; i < task.children.size(); i++) {
+            appendExportTask(rows, task.children.get(i), projectId, treeId, id, i + 1);
+        }
+    }
+
     String importTestTask(String projectId, String taskId, String name, String status) {
         Task existing = null;
         for (Task root : roots) {

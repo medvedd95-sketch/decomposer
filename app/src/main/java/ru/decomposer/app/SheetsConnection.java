@@ -40,9 +40,10 @@ final class SheetsConnection {
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final MainActivity activity;
     private boolean busy;
-    private enum Action { CHECK, CREATE_TEST, READ_TEST }
+    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST }
     private Action action = Action.CHECK;
     private String testToken;
+    private String exportProjectId;
 
     SheetsConnection(MainActivity activity) {
         this.activity = activity;
@@ -50,17 +51,31 @@ final class SheetsConnection {
 
     void save(Bundle state) {
         state.putString("sheets_action", action.name());
+        state.putString("sheets_export_project", exportProjectId);
     }
 
     void restore(Bundle state) {
-        if (state != null) action = Action.valueOf(state.getString("sheets_action", Action.CHECK.name()));
+        if (state != null) {
+            action = Action.valueOf(state.getString("sheets_action", Action.CHECK.name()));
+            exportProjectId = state.getString("sheets_export_project");
+        }
     }
 
     void connect() {
         if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево"};
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
-            .setItems(options, (dialog, index) -> authorize(Action.values()[index]))
+            .setItems(options, (dialog, index) -> {
+                Action selected = Action.values()[index];
+                if (selected == Action.EXPORT_TEST) {
+                    activity.chooseExportProject(id -> {
+                        exportProjectId = id;
+                        authorize(selected);
+                    });
+                } else {
+                    authorize(selected);
+                }
+            })
             .setNegativeButton("Отмена", null).show();
     }
 
@@ -68,7 +83,7 @@ final class SheetsConnection {
         if (busy) return;
         busy = true;
         action = requestedAction;
-        if (action == Action.READ_TEST && testToken != null) {
+        if ((action == Action.READ_TEST || action == Action.EXPORT_TEST) && testToken != null) {
             runCheck(action, testToken);
             return;
         }
@@ -111,6 +126,19 @@ final class SheetsConnection {
     }
 
     private void runCheck(Action requestedAction, String token) {
+        if (requestedAction == Action.EXPORT_TEST) {
+            try {
+                JSONArray rows = activity.exportProjectRows(exportProjectId);
+                if (rows.getJSONArray(1).length() > 999) {
+                    finish("Тестовая выгрузка поддерживает до 999 задач.");
+                    return;
+                }
+                new Thread(() -> exportProject(rows, token), "decomposer-sheets-export").start();
+            } catch (org.json.JSONException | IllegalArgumentException error) {
+                finish("Не удалось подготовить выбранный проект к выгрузке.");
+            }
+            return;
+        }
         new Thread(() -> {
             if (requestedAction == Action.CHECK) {
                 String message = checkHeaders(token);
@@ -253,6 +281,74 @@ final class SheetsConnection {
 
     private static JSONObject valueRange(String range, JSONArray row) throws org.json.JSONException {
         return new JSONObject().put("range", range).put("values", new JSONArray().put(row));
+    }
+
+    private void exportProject(JSONArray snapshot, String token) {
+        String message;
+        try {
+            JSONArray project = snapshot.getJSONArray(0);
+            JSONArray tasks = snapshot.getJSONArray(1);
+            JSONArray requests = new JSONArray()
+                .put(exportUpdate(201, 2, new JSONArray().put(project)))
+                .put(exportUpdate(202, 16, tasks));
+            requestJson(API + TEST_SHEET_ID + ":batchUpdate", token,
+                new JSONObject().put("requests", requests));
+            Uri endpoint = Uri.parse(API + TEST_SHEET_ID + "/values:batchGet").buildUpon()
+                .appendQueryParameter("ranges", "'Выгрузка проектов'!A2:B1000")
+                .appendQueryParameter("ranges", "'Выгрузка задач'!A2:P1000")
+                .appendQueryParameter("valueRenderOption", "UNFORMATTED_VALUE").build();
+            JSONArray saved = requestJson(endpoint.toString(), token, null).getJSONArray("valueRanges");
+            boolean verified = matchesRows(new JSONArray().put(project), saved.getJSONObject(0), 2)
+                && matchesRows(tasks, saved.getJSONObject(1), 16);
+            message = verified ? "Выгрузка проверена: " + project.getString(1)
+                + "\nЗадач: " + tasks.length() : "Запись выполнена, но проверка строк выявила расхождение.";
+        } catch (HttpError error) {
+            if (error.status == 401) activity.runOnUiThread(() -> testToken = null);
+            message = "Ошибка тестовой выгрузки HTTP " + error.status
+                + ". Проверь доступ к тестовой таблице и повтори.";
+        } catch (IOException | org.json.JSONException error) {
+            message = "Не удалось подтвердить выгрузку. Повтори проверку при доступном интернете.";
+        }
+        String result = message;
+        activity.runOnUiThread(() -> finish(result));
+    }
+
+    private static JSONObject exportUpdate(int sheetId, int columns, JSONArray source)
+        throws org.json.JSONException {
+        JSONArray rows = new JSONArray();
+        for (int i = 0; i < source.length(); i++) {
+            JSONArray cells = new JSONArray();
+            JSONArray row = source.getJSONArray(i);
+            for (int j = 0; j < row.length(); j++) {
+                Object value = row.get(j);
+                JSONObject data = new JSONObject();
+                if (value instanceof Boolean) data.put("boolValue", value);
+                else if (value instanceof Number) data.put("numberValue", value);
+                else data.put("stringValue", value);
+                cells.put(new JSONObject().put("userEnteredValue", data));
+            }
+            rows.put(new JSONObject().put("values", cells));
+        }
+        JSONObject range = new JSONObject().put("sheetId", sheetId)
+            .put("startRowIndex", 1).put("endRowIndex", 1000)
+            .put("startColumnIndex", 0).put("endColumnIndex", columns);
+        return new JSONObject().put("updateCells", new JSONObject().put("range", range)
+            .put("rows", rows).put("fields", "userEnteredValue"));
+    }
+
+    private static boolean matchesRows(JSONArray expected, JSONObject result, int columns)
+        throws org.json.JSONException {
+        JSONArray actual = result.optJSONArray("values");
+        if (actual == null) return expected.length() == 0;
+        if (actual.length() != expected.length()) return false;
+        for (int i = 0; i < expected.length(); i++) {
+            JSONArray expectedRow = expected.getJSONArray(i);
+            JSONArray actualRow = actual.getJSONArray(i);
+            for (int j = 0; j < columns; j++) {
+                if (!expectedRow.optString(j, "").equals(actualRow.optString(j, ""))) return false;
+            }
+        }
+        return true;
     }
 
     private static JSONObject requestJson(String endpoint, String token, JSONObject payload)
