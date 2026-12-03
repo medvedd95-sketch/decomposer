@@ -768,6 +768,7 @@ final class SheetsConnection {
             previewIndex(data[2]);
             java.util.Map<String, java.util.List<JSONArray>> operations = new java.util.LinkedHashMap<>();
             java.util.Map<String, Integer> latestVersions = new java.util.HashMap<>();
+            java.util.Map<String, JSONArray> creationOps = new java.util.LinkedHashMap<>();
             for (int i = 0; i < data[2].length(); i++) {
                 JSONArray op = data[2].getJSONArray(i);
                 if (!"Применена".equals(op.optString(7))) continue;
@@ -775,6 +776,12 @@ final class SheetsConnection {
                 int version = op.getInt(3) + 1;
                 latestVersions.merge(id, version, Math::max);
                 if (!"ChatGPT".equals(op.optString(6)) || version <= received.getOrDefault(id, 0)) continue;
+                if ("Создание".equals(op.optString(2)) && version == 1) {
+                    if (creationOps.putIfAbsent(id, op) != null) {
+                        throw new IllegalArgumentException("В журнале повторяется создание задачи.");
+                    }
+                    continue;
+                }
                 if (!"Редактирование".equals(op.optString(2))) {
                     throw new IllegalArgumentException("Журнал содержит неподдерживаемое изменение структуры.");
                 }
@@ -819,10 +826,35 @@ final class SheetsConnection {
                     }
                 }
             }
+            java.util.List<JSONArray> creations = new java.util.ArrayList<>();
+            for (java.util.Map.Entry<String, JSONArray> entry : creationOps.entrySet()) {
+                String id = entry.getKey();
+                JSONArray task = cloud.get(id);
+                if (task == null || latestVersions.getOrDefault(id, 0) != 1
+                    || task.optInt(11, -1) != 1 || task.optBoolean(12, true)
+                    || !"ChatGPT".equals(task.optString(14)) || task.optString(2).isEmpty()
+                    || task.optString(3).trim().isEmpty() || !task.optString(15, "").isEmpty()
+                    || !"Обычная".equals(task.optString(5)) || !"Не начата".equals(task.optString(6))
+                    || task.optInt(8, -1) != 0) {
+                    throw new IllegalArgumentException("Новая подзадача не совпадает с поддерживаемым форматом.");
+                }
+                JSONArray parent = cloud.get(task.getString(2));
+                if (parent == null || parent.optBoolean(12, true) || !task.getString(1).equals(parent.optString(1))) {
+                    throw new IllegalArgumentException("Родитель новой подзадачи отсутствует в дереве.");
+                }
+                JSONObject expected = new JSONObject(entry.getValue().getString(4));
+                JSONObject actual = taskFields(task);
+                for (String field : TASK_FIELDS) {
+                    if (!actual.getString(field).equals(expected.getString(field))) {
+                        throw new IllegalArgumentException("Новая подзадача расходится с журналом.");
+                    }
+                }
+                creations.add(task);
+            }
             activity.runOnUiThread(() -> {
                 if (activity.isFinishing() || activity.isDestroyed()) return;
                 try {
-                    finish(activity.applyWorkingChanges(operations, cloud));
+                    finish(activity.applyWorkingChanges(operations, cloud, creations));
                 } catch (org.json.JSONException error) {
                     finish("Не удалось разобрать правки из журнала.");
                 }

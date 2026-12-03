@@ -30,7 +30,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(active!=null){active=null;render();}else if(currentProject!=null){currentProject=null;render();}else if(workView){workView=false;render();}else super.onBackPressed();}
     private long nextId = 1;
     private static class Task {
-        long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; String testSheetId=""; String exportedTaskId=""; int receivedVersion;
+        long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; String testSheetId=""; String exportedTaskId=""; String cloudTaskId=""; int receivedVersion;
         boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
         Task(long id, String name) { this.id=id; this.name=name; }
     }
@@ -152,7 +152,8 @@ public final class MainActivity extends Activity {
             && !name.startsWith("Тестовый импорт: ");
     }
 
-    String applyWorkingChanges(Map<String, List<JSONArray>> operations, Map<String, JSONArray> cloud)
+    String applyWorkingChanges(Map<String, List<JSONArray>> operations, Map<String, JSONArray> cloud,
+                               List<JSONArray> creations)
         throws org.json.JSONException {
         Map<String, Task> local = workingTasksById();
         List<Runnable> staged = new ArrayList<>();
@@ -207,14 +208,60 @@ public final class MainActivity extends Activity {
                 task.receivedVersion = nextVersion;
             });
         }
+        int created = 0;
+        Map<Task, Integer> plannedChildren = new HashMap<>();
+        Map<String, String> localTrees = new HashMap<>();
+        JSONArray localRows = workingPreviewRows().getJSONArray(1);
+        for (int i = 0; i < localRows.length(); i++) {
+            JSONArray row = localRows.getJSONArray(i);
+            localTrees.put(row.getString(0), row.getString(1));
+        }
+        creations.sort(Comparator.comparingInt(row -> row.optInt(7)));
+        for (JSONArray row : creations) {
+            String id = row.getString(0);
+            String parentId = row.getString(2);
+            if (local.containsKey(id)) continue;
+            Task parent = local.get(parentId);
+            Task tree = local.get(row.getString(1));
+            String label = row.getString(3);
+            int nextOrder = parent == null ? 0
+                : plannedChildren.getOrDefault(parent, parent.children.size()) + 1;
+            if (parent == null || tree == null || parent.permanent || row.getInt(7) != nextOrder
+                || !row.getString(1).equals(localTrees.get(parentId))
+                || !existingSiblingOrderMatches(parent, tree.projectId, parentId, cloud)) {
+                conflicts.add(label + " (родитель или порядок подзадач изменился)");
+                continue;
+            }
+            plannedChildren.put(parent, nextOrder);
+            staged.add(() -> {
+                Task child = new Task(nextId++, label);
+                child.cloudTaskId = id;
+                child.projectId = tree.projectId;
+                child.comment = row.optString(4, "");
+                child.receivedVersion = 1;
+                parent.children.add(child);
+                parent.expanded = true;
+                parent.done = false;
+            });
+            created++;
+        }
         if (!staged.isEmpty()) {
             remember();
             staged.forEach(Runnable::run);
             save();
             render();
         }
-        return "Обновлено задач: " + count + "."
+        return "Добавлено подзадач: " + created + ". Обновлено задач: " + count + "."
             + (conflicts.isEmpty() ? "" : "\nКонфликты: " + String.join(", ", conflicts));
+    }
+
+    private boolean existingSiblingOrderMatches(Task parent, String projectId, String parentId,
+                                                Map<String, JSONArray> cloud) {
+        for (int i = 0; i < parent.children.size(); i++) {
+            JSONArray row = cloud.get(exportTaskId(projectId, parent.children.get(i)));
+            if (row == null || !parentId.equals(row.optString(2)) || row.optInt(7) != i + 1) return false;
+        }
+        return true;
     }
 
     JSONArray workingPreviewRows() throws org.json.JSONException {
@@ -244,6 +291,7 @@ public final class MainActivity extends Activity {
     }
 
     private String exportTaskId(String projectId, Task task) {
+        if (!task.cloudTaskId.isEmpty()) return task.cloudTaskId;
         return UUID.nameUUIDFromBytes((projectId + ":" + task.id)
             .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
     }
@@ -641,8 +689,8 @@ public final class MainActivity extends Activity {
             }).show();
     }
     private void collect(List<Task> list,List<Task> out,List<String> names,Task moving,int depth){for(Task t:list){if(contains(moving,t)||t.permanent)continue;out.add(t);StringBuilder indent=new StringBuilder();for(int n=0;n<Math.min(8,depth);n++)indent.append("  ");names.add(indent.toString()+t.name);collect(t.children,out,names,moving,depth+1);}}
-    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);if(t.receivedVersion>0)o.put("receivedVersion",t.receivedVersion);if(!t.exportedTaskId.isEmpty())o.put("exportedTaskId",t.exportedTaskId);if(!t.testSheetId.isEmpty())o.put("testSheetId",t.testSheetId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
-    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.receivedVersion=o.optInt("receivedVersion",0);t.exportedTaskId=o.optString("exportedTaskId","");t.testSheetId=o.optString("testSheetId","");t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
+    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);if(!t.cloudTaskId.isEmpty())o.put("cloudTaskId",t.cloudTaskId);if(t.receivedVersion>0)o.put("receivedVersion",t.receivedVersion);if(!t.exportedTaskId.isEmpty())o.put("exportedTaskId",t.exportedTaskId);if(!t.testSheetId.isEmpty())o.put("testSheetId",t.testSheetId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
+    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.cloudTaskId=o.optString("cloudTaskId","");t.receivedVersion=o.optInt("receivedVersion",0);t.exportedTaskId=o.optString("exportedTaskId","");t.testSheetId=o.optString("testSheetId","");t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
     private View historyArrow(boolean forward){
         boolean enabled=!(forward?redo:undo).isEmpty();
         View v=new View(this){
