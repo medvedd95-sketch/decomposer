@@ -82,29 +82,27 @@ final class SheetsConnection {
 
     void connect() {
         if (busy) {
-            android.widget.Toast.makeText(activity, "Проверка Google Таблицы уже выполняется.",
+            android.widget.Toast.makeText(activity, "Обмен с Google Таблицей уже идёт.",
                 android.widget.Toast.LENGTH_SHORT).show();
             return;
         }
-        String[] options = {"Подключить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации", "Первая выгрузка в рабочую таблицу", "Отправить изменения задач", "Получить изменения из рабочей таблицы"};
-        new AlertDialog.Builder(activity).setTitle("Google Таблица")
-            .setItems(options, (dialog, index) -> {
-                Action selected = Action.values()[index];
-                if (selected == Action.EXPORT_TEST) {
-                    activity.chooseExportProject(id -> {
-                        exportProjectId = id;
-                        authorize(selected);
-                    });
-                } else if (selected == Action.SEND_TEST_STATUS) {
-                    activity.chooseTaskForStatusTest(id -> {
-                        statusTaskId = id;
-                        authorize(selected);
-                    });
-                } else {
-                    authorize(selected);
-                }
-            })
-            .setNegativeButton("Отмена", null).show();
+        authorize(Action.CHECK);
+    }
+
+    void syncNow() {
+        if (busy) {
+            android.widget.Toast.makeText(activity, "Обмен с Google Таблицей уже идёт.",
+                android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!workingLinked()) {
+            connect();
+            return;
+        }
+        scheduler.removeCallbacks(syncAutomatically);
+        syncPending = false;
+        android.widget.Toast.makeText(activity, "Синхронизация…", android.widget.Toast.LENGTH_SHORT).show();
+        authorize(Action.PULL_WORKING);
     }
 
     void onResume() {
@@ -773,7 +771,7 @@ final class SheetsConnection {
                 .setNegativeButton("Отмена", (dialog, button) -> busy = false)
                 .setOnCancelListener(dialog -> busy = false)
                 .setPositiveButton("Отправить", (dialog, button) ->
-                    new Thread(() -> updateWorkingTasks(snapshot, token, received, deleted), "decomposer-working-update").start())
+                    new Thread(() -> updateWorkingTasks(snapshot, token, received, deleted, null), "decomposer-working-update").start())
                 .show();
         } catch (org.json.JSONException error) {
             finish("Не удалось подготовить локальные задачи.");
@@ -803,7 +801,7 @@ final class SheetsConnection {
     }
 
     private void updateWorkingTasks(JSONArray snapshot, String token, java.util.Map<String, Integer> received,
-                                    java.util.Set<String> deleted) {
+                                    java.util.Set<String> deleted, String pullSummary) {
         String message;
         boolean retry = false;
         try {
@@ -932,7 +930,7 @@ final class SheetsConnection {
                 if (!cloud[0].toString().equals(latestCloud[0].toString())
                     || !cloud[1].toString().equals(latestCloud[1].toString())
                     || !cloud[2].toString().equals(latestCloud[2].toString())) {
-                    throw new IllegalArgumentException("Таблица изменилась до записи. Повтори предпросмотр.");
+                    throw new IllegalArgumentException("Таблица изменилась до записи. Запусти синхронизацию ещё раз.");
                 }
                 if (journal.length() > 0) requests.put(appendInitialRows(102, journal));
                 requestJson(API + SHEET_ID + ":batchUpdate", token, new JSONObject().put("requests", requests));
@@ -967,9 +965,9 @@ final class SheetsConnection {
             retry = error instanceof IOException && !(error instanceof HttpError);
             message = "Отправку не удалось подтвердить"
                 + (error instanceof HttpError ? " (HTTP " + ((HttpError) error).status + ")" : "")
-                + ". Проверь рабочую таблицу через предпросмотр.";
+                + ". Проверь подключение и повтори синхронизацию.";
         }
-        String report = message;
+        String report = pullSummary == null ? message : pullSummary + "\n" + message;
         boolean retryOnConnection = retry;
         activity.runOnUiThread(() -> finishWorkingAttempt(report, retryOnConnection));
     }
@@ -1131,8 +1129,8 @@ final class SheetsConnection {
                     } finally {
                         applyingWorkingPull = false;
                     }
-                    if (automatic && !summary.contains("Конфликты:")) {
-                        sendAutomatically(token);
+                    if (!summary.contains("Конфликты:")) {
+                        sendWorkingTasks(token, automatic ? null : summary);
                     } else {
                         finish(summary);
                     }
@@ -1148,15 +1146,15 @@ final class SheetsConnection {
         }
     }
 
-    private void sendAutomatically(String token) {
+    private void sendWorkingTasks(String token, String pullSummary) {
         try {
             JSONArray snapshot = activity.workingPreviewRows();
             java.util.Map<String, Integer> received = activity.receivedWorkingVersions();
             java.util.Set<String> deleted = activity.workingDeletedIds();
-            new Thread(() -> updateWorkingTasks(snapshot, token, received, deleted),
-                "decomposer-automatic-upload").start();
+            new Thread(() -> updateWorkingTasks(snapshot, token, received, deleted, pullSummary),
+                "decomposer-working-upload").start();
         } catch (org.json.JSONException error) {
-            finish("Не удалось подготовить задачи для автоматической отправки.");
+            finish("Не удалось подготовить задачи для отправки.");
         }
     }
 
@@ -1290,7 +1288,7 @@ final class SheetsConnection {
     }
 
     private void finishWorkingAttempt(String message, boolean retry) {
-        boolean retryAutomatically = automatic && retry;
+        boolean retryAutomatically = retry && (automatic || action == Action.PULL_WORKING);
         finish(message);
         if (retryAutomatically) requestAutomaticSync(30000);
     }
@@ -1311,7 +1309,8 @@ final class SheetsConnection {
             lastAutomaticError = success ? null : message;
             return;
         }
-        new AlertDialog.Builder(activity).setTitle("Google Таблица").setMessage(message)
+        new AlertDialog.Builder(activity)
+            .setTitle(action == Action.PULL_WORKING ? "Синхронизация" : "Google Таблица").setMessage(message)
             .setPositiveButton("ОК", null).show();
     }
 }
