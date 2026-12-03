@@ -30,7 +30,8 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(active!=null){active=null;render();}else if(currentProject!=null){currentProject=null;render();}else if(workView){workView=false;render();}else super.onBackPressed();}
     private long nextId = 1;
     private static class Task {
-        long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
+        long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; String testSheetId="";
+        boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
         Task(long id, String name) { this.id=id; this.name=name; }
     }
     @Override public void onCreate(Bundle b) { super.onCreate(b); sheetsConnection.restore(b); getWindow().setStatusBarColor(BACK); getWindow().setNavigationBarColor(BACK); load(); render(); }
@@ -110,6 +111,47 @@ public final class MainActivity extends Activity {
     @Override protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         sheetsConnection.onActivityResult(requestCode, resultCode, data);
+    }
+
+    String importTestTask(String projectId, String taskId, String name, String status) {
+        Task existing = null;
+        for (Task root : roots) {
+            existing = findTestTask(root, taskId);
+            if (existing == null) continue;
+            if (!projectId.equals(root.projectId)) {
+                return "Тестовая задача перенесена в другой проект. Изменение не применено.";
+            }
+            break;
+        }
+        if (existing == null || !existing.name.equals(name)) {
+            remember();
+            if (existing == null) {
+                projects.putIfAbsent(projectId, "Тестовый проект");
+                existing = new Task(nextId++, name);
+                existing.projectId = projectId;
+                existing.testSheetId = taskId;
+                existing.done = "Завершена".equals(status);
+                existing.working = "В работе".equals(status);
+                roots.add(existing);
+            } else {
+                existing.name = name;
+            }
+            save();
+        }
+        active = null;
+        currentProject = projectId;
+        projectWorkView = false;
+        render();
+        return "Название в дереве: " + name;
+    }
+
+    private Task findTestTask(Task task, String id) {
+        if (id.equals(task.testSheetId)) return task;
+        for (Task child : task.children) {
+            Task match = findTestTask(child, id);
+            if (match != null) return match;
+        }
+        return null;
     }
     private int permanentColor(Task t){return t.done?BLUE:t.working?0xff22c55e:t.paused?0xfffbbf24:GRAY;}
     private TextView taskRing(Task t){if(!t.permanent)return progressRing(percent(t));int color=permanentColor(t);TextView v=text("∞",30,color);v.setGravity(Gravity.CENTER);GradientDrawable d=bg(CARD,50);d.setStroke(dp(3),color);v.setBackground(d);return v;}
@@ -328,8 +370,8 @@ public final class MainActivity extends Activity {
             }).show();
     }
     private void collect(List<Task> list,List<Task> out,List<String> names,Task moving,int depth){for(Task t:list){if(contains(moving,t)||t.permanent)continue;out.add(t);StringBuilder indent=new StringBuilder();for(int n=0;n<Math.min(8,depth);n++)indent.append("  ");names.add(indent.toString()+t.name);collect(t.children,out,names,moving,depth+1);}}
-    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
-    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
+    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);if(!t.testSheetId.isEmpty())o.put("testSheetId",t.testSheetId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
+    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.testSheetId=o.optString("testSheetId","");t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
     private View historyArrow(boolean forward){
         boolean enabled=!(forward?redo:undo).isEmpty();
         View v=new View(this){

@@ -38,13 +38,13 @@ final class SheetsConnection {
     private static final String TASK_ROW = "'Задачи'!A2:P2";
     private static final String DRIVE_FILE = "https://www.googleapis.com/auth/drive.file";
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
-    private final Activity activity;
+    private final MainActivity activity;
     private boolean busy;
     private enum Action { CHECK, CREATE_TEST, READ_TEST }
     private Action action = Action.CHECK;
     private String testToken;
 
-    SheetsConnection(Activity activity) {
+    SheetsConnection(MainActivity activity) {
         this.activity = activity;
     }
 
@@ -58,7 +58,7 @@ final class SheetsConnection {
 
     void connect() {
         if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Прочитать тестовую задачу"};
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
             .setItems(options, (dialog, index) -> authorize(Action.values()[index]))
             .setNegativeButton("Отмена", null).show();
@@ -112,9 +112,12 @@ final class SheetsConnection {
 
     private void runCheck(Action requestedAction, String token) {
         new Thread(() -> {
-            String message = requestedAction == Action.CHECK
-                ? checkHeaders(token) : testExchange(requestedAction, token);
-            activity.runOnUiThread(() -> finish(message));
+            if (requestedAction == Action.CHECK) {
+                String message = checkHeaders(token);
+                activity.runOnUiThread(() -> finish(message));
+            } else {
+                testExchange(requestedAction, token);
+            }
         }, "decomposer-sheets-check").start();
     }
 
@@ -184,7 +187,8 @@ final class SheetsConnection {
         return first == null ? new JSONArray() : first;
     }
 
-    private String testExchange(Action requestedAction, String token) {
+    private void testExchange(Action requestedAction, String token) {
+        String message;
         try {
             JSONArray rows = testRows(token);
             JSONArray project = headers(rows.getJSONObject(0));
@@ -205,29 +209,39 @@ final class SheetsConnection {
                 task = headers(rows.getJSONObject(1));
             }
             if (project.length() == 0 && task.length() == 0) {
-                return "Тестовой задачи пока нет. Сначала создай её из приложения.";
-            }
-            if (!TEST_PROJECT.equals(project.optString(0))
+                message = "Тестовой задачи пока нет. Сначала создай её из приложения.";
+            } else if (!TEST_PROJECT.equals(project.optString(0))
                 || !TEST_TASK.equals(task.optString(0))
                 || !TEST_TASK.equals(task.optString(1))
-                || !TEST_PROJECT.equals(task.optString(15))) {
-                return "В тестовых строках обнаружены неожиданные данные. Запись остановлена.";
+                || !TEST_PROJECT.equals(task.optString(15))
+                || task.optString(3).trim().isEmpty()) {
+                message = "В тестовых строках обнаружены неожиданные данные.";
+            } else if (requestedAction == Action.READ_TEST) {
+                String name = task.optString(3);
+                String status = task.optString(6);
+                activity.runOnUiThread(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
+                    finish(activity.importTestTask(TEST_PROJECT, TEST_TASK, name, status));
+                });
+                return;
+            } else {
+                message = "Тестовая задача найдена в таблице.\n\nНазвание: " + task.optString(3);
             }
-            String prefix = requestedAction == Action.CREATE_TEST
-                ? "Тестовая задача найдена в таблице." : "Тестовая задача прочитана из таблицы.";
-            return prefix + "\n\nНазвание: " + task.optString(3) + "\nСтатус: " + task.optString(6);
         } catch (HttpError error) {
             if (error.status == 401) {
                 activity.runOnUiThread(() -> testToken = null);
-                return "Доступ к тестовой таблице истёк. Повтори проверку.";
+                message = "Доступ к тестовой таблице истёк. Повтори проверку.";
+            } else {
+                message = "Тестовая таблица вернула HTTP " + error.status
+                    + ". Проверь аккаунт и выбор файла «Декомпозитор · тест обмена».";
             }
-            return "Тестовая таблица вернула HTTP " + error.status
-                + ". Проверь аккаунт и выбор файла «Декомпозитор · тест обмена».";
         } catch (IOException error) {
-            return "Не удалось связаться с Google Таблицами. Повтори проверку при доступном интернете.";
+            message = "Не удалось связаться с Google Таблицами. Повтори проверку при доступном интернете.";
         } catch (org.json.JSONException error) {
-            return "Тестовая таблица вернула неожиданный ответ.";
+            message = "Тестовая таблица вернула неожиданный ответ.";
         }
+        String result = message;
+        activity.runOnUiThread(() -> finish(result));
     }
 
     private JSONArray testRows(String token) throws IOException, org.json.JSONException {
