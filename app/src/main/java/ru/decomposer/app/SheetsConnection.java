@@ -40,7 +40,7 @@ final class SheetsConnection {
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final MainActivity activity;
     private boolean busy;
-    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST }
+    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST }
     private Action action = Action.CHECK;
     private String testToken;
     private String exportProjectId;
@@ -63,7 +63,7 @@ final class SheetsConnection {
 
     void connect() {
         if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу"};
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
             .setItems(options, (dialog, index) -> {
                 Action selected = Action.values()[index];
@@ -83,7 +83,7 @@ final class SheetsConnection {
         if (busy) return;
         busy = true;
         action = requestedAction;
-        if ((action == Action.READ_TEST || action == Action.EXPORT_TEST) && testToken != null) {
+        if ((action == Action.READ_TEST || action == Action.EXPORT_TEST || action == Action.IMPORT_TEST) && testToken != null) {
             runCheck(action, testToken);
             return;
         }
@@ -126,6 +126,10 @@ final class SheetsConnection {
     }
 
     private void runCheck(Action requestedAction, String token) {
+        if (requestedAction == Action.IMPORT_TEST) {
+            new Thread(() -> importProject(token), "decomposer-sheets-import").start();
+            return;
+        }
         if (requestedAction == Action.EXPORT_TEST) {
             try {
                 JSONArray rows = activity.exportProjectRows(exportProjectId);
@@ -293,11 +297,7 @@ final class SheetsConnection {
                 .put(exportUpdate(202, 16, tasks));
             requestJson(API + TEST_SHEET_ID + ":batchUpdate", token,
                 new JSONObject().put("requests", requests));
-            Uri endpoint = Uri.parse(API + TEST_SHEET_ID + "/values:batchGet").buildUpon()
-                .appendQueryParameter("ranges", "'Выгрузка проектов'!A2:B1000")
-                .appendQueryParameter("ranges", "'Выгрузка задач'!A2:P1000")
-                .appendQueryParameter("valueRenderOption", "UNFORMATTED_VALUE").build();
-            JSONArray saved = requestJson(endpoint.toString(), token, null).getJSONArray("valueRanges");
+            JSONArray saved = readExport(token);
             boolean verified = matchesRows(new JSONArray().put(project), saved.getJSONObject(0), 2)
                 && matchesRows(tasks, saved.getJSONObject(1), 16);
             message = verified ? "Выгрузка проверена: " + project.getString(1)
@@ -311,6 +311,43 @@ final class SheetsConnection {
         }
         String result = message;
         activity.runOnUiThread(() -> finish(result));
+    }
+
+    private JSONArray readExport(String token) throws IOException, org.json.JSONException {
+        Uri endpoint = Uri.parse(API + TEST_SHEET_ID + "/values:batchGet").buildUpon()
+            .appendQueryParameter("ranges", "'Выгрузка проектов'!A2:B1000")
+            .appendQueryParameter("ranges", "'Выгрузка задач'!A2:P1000")
+            .appendQueryParameter("valueRenderOption", "UNFORMATTED_VALUE").build();
+        return requestJson(endpoint.toString(), token, null).getJSONArray("valueRanges");
+    }
+
+    private void importProject(String token) {
+        try {
+            JSONArray data = readExport(token);
+            JSONArray projects = data.getJSONObject(0).optJSONArray("values");
+            if (projects == null || projects.length() != 1) {
+                activity.runOnUiThread(() -> finish("Для импорта нужна выгрузка одного проекта."));
+                return;
+            }
+            JSONArray project = projects.getJSONArray(0);
+            JSONArray taskRows = data.getJSONObject(1).optJSONArray("values");
+            JSONArray tasks = taskRows == null ? new JSONArray() : taskRows;
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                try {
+                    finish(activity.importExportedProject(project, tasks));
+                } catch (IllegalArgumentException | org.json.JSONException error) {
+                    finish("Импорт отклонён: " + error.getMessage());
+                }
+            });
+        } catch (HttpError error) {
+            activity.runOnUiThread(() -> {
+                if (error.status == 401) testToken = null;
+                finish("Ошибка чтения тестовой таблицы HTTP " + error.status + ".");
+            });
+        } catch (IOException | org.json.JSONException error) {
+            activity.runOnUiThread(() -> finish("Не удалось прочитать выгрузку из тестовой таблицы."));
+        }
     }
 
     private static JSONObject exportUpdate(int sheetId, int columns, JSONArray source)

@@ -157,6 +157,99 @@ public final class MainActivity extends Activity {
         }
     }
 
+    String importExportedProject(JSONArray project, JSONArray rows) throws org.json.JSONException {
+        String sourceId = UUID.fromString(project.getString(0)).toString();
+        String name = project.getString(1);
+        if (name.trim().isEmpty()) throw new IllegalArgumentException("Пустое название проекта.");
+        String localProjectId = UUID.nameUUIDFromBytes(("test-import:" + sourceId)
+            .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+        Map<String, JSONArray> byId = new LinkedHashMap<>();
+        Map<String, List<JSONArray>> byParent = new HashMap<>();
+        Map<String, Task> imported = new LinkedHashMap<>();
+        long candidateId = nextId;
+        for (int i = 0; i < rows.length(); i++) {
+            JSONArray row = rows.getJSONArray(i);
+            String key = row.getString(0);
+            UUID.fromString(key);
+            String parent = row.optString(2, "");
+            String title = row.getString(3);
+            String type = row.getString(5);
+            String status = row.getString(6);
+            if (title.trim().isEmpty() || row.optBoolean(12, true)
+                || byId.putIfAbsent(key, row) != null
+                || !("Обычная".equals(type) || "Постоянная".equals(type))) {
+                throw new IllegalArgumentException("Некорректная строка задачи.");
+            }
+            Task task = new Task(candidateId++, title);
+            task.projectId = localProjectId;
+            task.comment = row.optString(4, "");
+            task.permanent = "Постоянная".equals(type);
+            switch (status) {
+                case "Завершена": task.done = true; break;
+                case "В работе": task.working = true; break;
+                case "На паузе":
+                    if (!task.permanent) throw new IllegalArgumentException("Некорректный статус.");
+                    task.paused = true;
+                    break;
+                case "Не начата": break;
+                default: throw new IllegalArgumentException("Неизвестный статус.");
+            }
+            imported.put(key, task);
+            byParent.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(row);
+        }
+        List<Task> newRoots = new ArrayList<>();
+        for (Map.Entry<String, List<JSONArray>> entry : byParent.entrySet()) {
+            String parentId = entry.getKey();
+            Task parent = imported.get(parentId);
+            if (!parentId.isEmpty() && (parent == null || parent.permanent)) {
+                throw new IllegalArgumentException("Некорректная родительская задача.");
+            }
+            List<JSONArray> siblings = entry.getValue();
+            siblings.sort(Comparator.comparingInt(row -> row.optInt(7, -1)));
+            for (int i = 0; i < siblings.size(); i++) {
+                JSONArray row = siblings.get(i);
+                String id = row.getString(0);
+                String tree = row.getString(1);
+                if (row.getInt(7) != i + 1) throw new IllegalArgumentException("Некорректный порядок задач.");
+                if (parent == null) {
+                    if (!id.equals(tree) || !sourceId.equals(row.optString(15))) {
+                        throw new IllegalArgumentException("Некорректная связь дерева с проектом.");
+                    }
+                    newRoots.add(imported.get(id));
+                } else {
+                    if (!tree.equals(byId.get(parentId).getString(1)) || !row.optString(15, "").isEmpty()) {
+                        throw new IllegalArgumentException("Некорректная связь задачи с деревом.");
+                    }
+                    parent.children.add(imported.get(id));
+                }
+            }
+        }
+        ArrayDeque<Task> pending = new ArrayDeque<>(newRoots);
+        int reachable = 0;
+        while (!pending.isEmpty()) {
+            Task task = pending.removeFirst();
+            reachable++;
+            pending.addAll(task.children);
+        }
+        if (reachable != imported.size()) throw new IllegalArgumentException("В дереве обнаружен цикл.");
+        for (Map.Entry<String, Task> entry : imported.entrySet()) {
+            if (percent(entry.getValue()) != byId.get(entry.getKey()).getInt(8)) {
+                throw new IllegalArgumentException("Прогресс задачи не совпадает с выгрузкой.");
+            }
+        }
+        remember();
+        roots.removeIf(task -> localProjectId.equals(task.projectId));
+        projects.put(localProjectId, "Тестовый импорт: " + name);
+        roots.addAll(newRoots);
+        nextId = candidateId;
+        save();
+        active = null;
+        currentProject = localProjectId;
+        projectWorkView = false;
+        render();
+        return "Тестовый импорт завершён. Задач: " + imported.size();
+    }
+
     String importTestTask(String projectId, String taskId, String name, String status) {
         Task existing = null;
         for (Task root : roots) {
