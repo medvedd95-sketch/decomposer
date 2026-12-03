@@ -65,7 +65,7 @@ public final class MainActivity extends Activity {
         for(TextView tab:new TextView[]{tree,work}){tab.setGravity(Gravity.CENTER);tabs.addView(tab,new LinearLayout.LayoutParams(0,dp(48),1));}
         tree.setOnClickListener(v->showWork(false));work.setOnClickListener(v->showWork(true));page.addView(tabs);}
         if (active == null && currentProject == null && !showingWork) {
-            TextView sheetLink = text("Проверить Google Таблицу", 14, BLUE);
+            TextView sheetLink = text("Google Таблица", 14, BLUE);
             sheetLink.setPadding(dp(20), 0, dp(20), 0);
             sheetLink.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
             page.addView(sheetLink, new LinearLayout.LayoutParams(-1, dp(48)));
@@ -124,6 +124,21 @@ public final class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Что выгрузить в тестовую таблицу?")
             .setItems(names, (dialog, index) -> selected.accept(ids[index]))
             .setNegativeButton("Отмена", null).show();
+    }
+
+    JSONArray workingPreviewRows() throws org.json.JSONException {
+        JSONArray projectRows = new JSONArray();
+        JSONArray taskRows = new JSONArray();
+        for (Map.Entry<String, String> project : projects.entrySet()) {
+            String id = project.getKey();
+            if ("f6158423-63a9-4c54-8805-52f080b19cbb".equals(id)
+                || project.getValue().startsWith("Тестовый импорт: ")) continue;
+            JSONArray snapshot = exportProjectRows(id);
+            projectRows.put(snapshot.getJSONArray(0));
+            JSONArray tasks = snapshot.getJSONArray(1);
+            for (int i = 0; i < tasks.length(); i++) taskRows.put(tasks.getJSONArray(i));
+        }
+        return new JSONArray().put(projectRows).put(taskRows);
     }
 
     JSONArray exportProjectRows(String projectId) throws org.json.JSONException {

@@ -40,7 +40,7 @@ final class SheetsConnection {
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final MainActivity activity;
     private boolean busy;
-    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS }
+    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS, PREVIEW }
     private Action action = Action.CHECK;
     private String testToken;
     private String exportProjectId;
@@ -66,7 +66,7 @@ final class SheetsConnection {
 
     void connect() {
         if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи"};
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
             .setItems(options, (dialog, index) -> {
                 Action selected = Action.values()[index];
@@ -91,7 +91,7 @@ final class SheetsConnection {
         if (busy) return;
         busy = true;
         action = requestedAction;
-        if (action != Action.CHECK && action != Action.CREATE_TEST && testToken != null) {
+        if (!isWorkingAction(action) && action != Action.CREATE_TEST && testToken != null) {
             runCheck(action, testToken);
             return;
         }
@@ -102,7 +102,7 @@ final class SheetsConnection {
             .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER, "true")
             .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_MIMETYPES, SHEET_MIME)
             .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_FILE_IDS,
-                action == Action.CHECK ? SHEET_ID : TEST_SHEET_ID)
+                isWorkingAction(action) ? SHEET_ID : TEST_SHEET_ID)
             .build();
         Identity.getAuthorizationClient(activity).authorize(request)
             .addOnSuccessListener(this::handleAuthorization)
@@ -129,11 +129,24 @@ final class SheetsConnection {
             finish("Google не предоставил доступ к таблице.");
             return;
         }
-        if (action != Action.CHECK) testToken = token;
+        if (!isWorkingAction(action)) testToken = token;
         runCheck(action, token);
     }
 
+    private static boolean isWorkingAction(Action action) {
+        return action == Action.CHECK || action == Action.PREVIEW;
+    }
+
     private void runCheck(Action requestedAction, String token) {
+        if (requestedAction == Action.PREVIEW) {
+            try {
+                JSONArray local = activity.workingPreviewRows();
+                new Thread(() -> previewWorkingTable(local, token), "decomposer-sheets-preview").start();
+            } catch (org.json.JSONException error) {
+                finish("Не удалось подготовить локальный список задач.");
+            }
+            return;
+        }
         if (requestedAction == Action.SEND_TEST_STATUS) {
             String id = statusTaskId;
             new Thread(() -> sendTestStatus(id, token), "decomposer-sheets-status").start();
@@ -459,6 +472,106 @@ final class SheetsConnection {
             }
         }
         return true;
+    }
+
+    private void previewWorkingTable(JSONArray local, String token) {
+        String message;
+        try {
+            Uri endpoint = Uri.parse(API + SHEET_ID + "/values:batchGet").buildUpon()
+                .appendQueryParameter("ranges", "'Проекты'!A:B")
+                .appendQueryParameter("ranges", "'Задачи'!A:P")
+                .appendQueryParameter("ranges", "'Журнал операций'!A:H")
+                .appendQueryParameter("valueRenderOption", "UNFORMATTED_VALUE").build();
+            JSONObject response = requestJson(endpoint.toString(), token, null);
+            if (!SHEET_ID.equals(response.optString("spreadsheetId"))) {
+                throw new IllegalArgumentException("Google вернул другую таблицу.");
+            }
+            JSONArray ranges = response.getJSONArray("valueRanges");
+            JSONArray cloudProjects = checkedRows(ranges.getJSONObject(0), "ID проекта", 1, "Название");
+            JSONArray cloudTasks = checkedRows(ranges.getJSONObject(1), "ID задачи", 15, "ID проекта");
+            JSONArray journal = checkedRows(ranges.getJSONObject(2), "ID операции", 7, "Результат");
+            String projects = comparePreviewRows(local.getJSONArray(0), cloudProjects, 1, new int[]{1});
+            String tasks = comparePreviewRows(local.getJSONArray(1), cloudTasks, 3,
+                new int[]{1, 2, 3, 4, 5, 6, 7, 8, 12, 15});
+            message = "Проекты\n" + projects + "\n\nЗадачи\n" + tasks
+                + "\n\nСтрок в журнале операций: " + journal.length()
+                + (journal.length() > 0 ? ". Их нужно разобрать перед записью." : "")
+                + "\n\nЭто сравнение по ID. Изменения не применены.";
+        } catch (HttpError error) {
+            message = "Рабочая таблица вернула HTTP " + error.status
+                + ". Проверь, что выбрана таблица «Декомпозитор».";
+        } catch (IllegalArgumentException error) {
+            message = error.getMessage();
+        } catch (IOException | org.json.JSONException error) {
+            message = "Не удалось прочитать рабочую таблицу для сравнения.";
+        }
+        String report = message;
+        activity.runOnUiThread(() -> finish(report));
+    }
+
+    private static JSONArray checkedRows(JSONObject range, String firstHeader, int lastIndex, String lastHeader)
+        throws org.json.JSONException {
+        JSONArray header = headers(range);
+        if (!firstHeader.equals(header.optString(0)) || !lastHeader.equals(header.optString(lastIndex))) {
+            throw new IllegalArgumentException("Заголовки рабочей таблицы не совпадают с ожидаемыми.");
+        }
+        JSONArray values = range.getJSONArray("values");
+        JSONArray rows = new JSONArray();
+        for (int i = 1; i < values.length(); i++) {
+            JSONArray row = values.getJSONArray(i);
+            boolean filled = false;
+            for (int j = 0; j < row.length(); j++) filled |= !row.optString(j, "").isEmpty();
+            if (filled) rows.put(row);
+        }
+        return rows;
+    }
+
+    private static String comparePreviewRows(JSONArray localRows, JSONArray cloudRows, int title, int[] columns)
+        throws org.json.JSONException {
+        java.util.Map<String, JSONArray> cloud = previewIndex(cloudRows);
+        java.util.Map<String, JSONArray> local = previewIndex(localRows);
+        int localOnly = 0;
+        int conflicts = 0;
+        int same = 0;
+        java.util.List<String> examples = new java.util.ArrayList<>();
+        for (java.util.Map.Entry<String, JSONArray> entry : local.entrySet()) {
+            JSONArray remote = cloud.remove(entry.getKey());
+            if (remote == null) {
+                localOnly++;
+                continue;
+            }
+            JSONArray row = entry.getValue();
+            boolean matches = true;
+            for (int column : columns) {
+                matches &= row.optString(column, "").equals(remote.optString(column, ""));
+            }
+            if (matches) same++;
+            else {
+                conflicts++;
+                if (examples.size() < 5) examples.add(row.optString(title, entry.getKey()));
+            }
+        }
+        return "Только на телефоне: " + localOnly + "\nТолько в таблице: " + cloud.size()
+            + "\nСовпадают: " + same + "\nРазличаются при одинаковом ID: " + conflicts
+            + (examples.isEmpty() ? "" : "\nПримеры: " + String.join(", ", examples));
+    }
+
+    private static java.util.Map<String, JSONArray> previewIndex(JSONArray rows)
+        throws org.json.JSONException {
+        java.util.Map<String, JSONArray> index = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < rows.length(); i++) {
+            JSONArray row = rows.getJSONArray(i);
+            String key = row.optString(0, "");
+            try {
+                key = java.util.UUID.fromString(key).toString();
+            } catch (IllegalArgumentException error) {
+                throw new IllegalArgumentException("В данных есть строка без корректного UUID. Сравнение остановлено.");
+            }
+            if (index.putIfAbsent(key, row) != null) {
+                throw new IllegalArgumentException("В данных есть повторяющийся ID. Сравнение остановлено.");
+            }
+        }
+        return index;
     }
 
     private static JSONObject requestJson(String endpoint, String token, JSONObject payload)
