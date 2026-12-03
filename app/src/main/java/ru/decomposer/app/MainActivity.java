@@ -78,17 +78,17 @@ public final class MainActivity extends Activity {
         } else if (currentProject != null) {
             for (Task root : visibleRoots) {
                 if (showingWork) addWork(root, "", root);
-                else addTreeCard(root);
+                else addRow(root, 0);
             }
             if (visibleRoots.isEmpty()) rows.addView(text("Нажмите +, чтобы создать первую задачу", 16, GRAY));
         } else {
             for (Map.Entry<String, String> project : projects.entrySet()) {
                 List<Task> projectTasks = projectRoots(project.getKey());
                 if (showingWork && workCount(projectTasks) == 0) continue;
-                addProjectHeading(project.getKey(), project.getValue());
+                if (showingWork) addProjectHeading(project.getKey(), project.getValue());
+                else addProjectCard(project.getKey(), project.getValue(), projectTasks);
                 for (Task root : projectTasks) {
                     if (showingWork) addWork(root, "", root);
-                    else addTreeCard(root);
                 }
             }
             if (projects.isEmpty()) rows.addView(text("Нажмите +, чтобы создать проект", 16, GRAY));
@@ -129,16 +129,49 @@ public final class MainActivity extends Activity {
         return result;
     }
 
+    private void openProject(String id) {
+        currentProject = id;
+        projectWorkView = workView;
+        render();
+    }
+
+    private void addProjectCard(String id, String name, List<Task> tasks) {
+        int total = 0;
+        int done = 0;
+        for (Task task : tasks) {
+            total += leaves(task);
+            done += completed(task);
+        }
+        LinearLayout card = new LinearLayout(this);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(8), dp(7), dp(8), dp(7));
+        GradientDrawable background = bg(CARD, 2);
+        background.setStroke(dp(1), GRAY);
+        card.setBackground(background);
+        LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(-1, dp(67));
+        cardParams.topMargin = dp(6);
+        card.addView(progressRing(total == 0 ? 0 : (int) Math.round(100.0 * done / total)),
+            new LinearLayout.LayoutParams(dp(47), dp(47)));
+        TextView label = text(name, 16, WHITE);
+        label.setSingleLine(true);
+        label.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, -1, 1);
+        labelParams.setMargins(dp(12), 0, dp(4), 0);
+        card.addView(label, labelParams);
+        TextView arrow = text("›", 28, BLUE);
+        arrow.setGravity(Gravity.CENTER);
+        card.addView(arrow, new LinearLayout.LayoutParams(dp(32), -1));
+        card.setOnClickListener(v -> openProject(id));
+        card.setOnLongClickListener(v -> { editProject(id); return true; });
+        rows.addView(card, cardParams);
+    }
+
     private void addProjectHeading(String id, String name) {
         TextView heading = text(name + "   ›", 18, WHITE);
         heading.setTypeface(null, Typeface.BOLD);
         heading.setPadding(dp(8), 0, dp(8), 0);
         rows.addView(heading, new LinearLayout.LayoutParams(-1, dp(48)));
-        heading.setOnClickListener(v -> {
-            currentProject = id;
-            projectWorkView = workView;
-            render();
-        });
+        heading.setOnClickListener(v -> openProject(id));
         heading.setOnLongClickListener(v -> { editProject(id); return true; });
     }
 
@@ -164,14 +197,6 @@ public final class MainActivity extends Activity {
             }).show();
     }
 
-    private void addTreeCard(Task t){
-        LinearLayout card=new LinearLayout(this);card.setGravity(Gravity.CENTER_VERTICAL);card.setPadding(dp(8),dp(7),dp(8),dp(7));card.setBackground(bg(CARD,18));
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(67));lp.setMargins(0,dp(6),0,0);
-        TextView ring=taskRing(t);card.addView(ring,new LinearLayout.LayoutParams(dp(47),dp(47)));
-        TextView name=taskName(t,16,"  ▤","");name.setSingleLine(true);name.setEllipsize(android.text.TextUtils.TruncateAt.END);LinearLayout.LayoutParams np=new LinearLayout.LayoutParams(0,-1,1);np.setMargins(dp(12),0,dp(4),0);card.addView(name,np);
-        TextView arrow=text("›",28,BLUE);arrow.setGravity(Gravity.CENTER);card.addView(arrow,new LinearLayout.LayoutParams(dp(32),-1));
-        card.setOnClickListener(v->{active=t;render();});card.setOnLongClickListener(v->{options(t);return true;});rows.addView(card,lp);
-    }
     private int visibleDepth(Task t){int n=0;if(t.expanded)for(Task c:t.children)n=Math.max(n,1+visibleDepth(c));return n;}
     private void addRow(Task t,int depth){addRow(t,depth,new ArrayList<Boolean>());}
     private int treeIndent(int depth){int available=(int)(getResources().getDisplayMetrics().widthPixels/getResources().getDisplayMetrics().density);return Math.min(depth*32,Math.max(0,available-220));}
@@ -324,16 +349,42 @@ public final class MainActivity extends Activity {
             }
             tasks = state.getJSONArray("tasks");
         }
+        boolean splitLegacyProject = "Мои задачи".equals(restoredProjects.get(DEFAULT_PROJECT));
         ArrayList<Task> restoredTasks = new ArrayList<>();
+        LinkedHashMap<String, String> migratedProjects = new LinkedHashMap<>();
         for (int i = 0; i < tasks.length(); i++) {
             Task task = fromJson(tasks.getJSONObject(i));
-            restoredProjects.putIfAbsent(task.projectId, "Мои задачи");
+            if (splitLegacyProject && DEFAULT_PROJECT.equals(task.projectId)) {
+                String key = migrationNamespace() + ":" + task.id;
+                task.projectId = UUID.nameUUIDFromBytes(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+                migratedProjects.put(task.projectId, task.name);
+            } else {
+                restoredProjects.putIfAbsent(task.projectId, "Мои задачи");
+            }
             restoredTasks.add(task);
         }
         projects.clear();
-        projects.putAll(restoredProjects);
+        for (Map.Entry<String, String> project : restoredProjects.entrySet()) {
+            if (splitLegacyProject && DEFAULT_PROJECT.equals(project.getKey())) {
+                projects.putAll(migratedProjects);
+            } else {
+                projects.put(project.getKey(), project.getValue());
+            }
+        }
         roots.clear();
         roots.addAll(restoredTasks);
+    }
+
+    private String migrationNamespace() {
+        android.content.SharedPreferences prefs = getPreferences(Context.MODE_PRIVATE);
+        String namespace = prefs.getString("project_migration_namespace", null);
+        if (namespace == null) {
+            namespace = UUID.randomUUID().toString();
+            if (!prefs.edit().putString("project_migration_namespace", namespace).commit()) {
+                throw new IllegalStateException("Could not save project migration namespace");
+            }
+        }
+        return namespace;
     }
     private void push(ArrayDeque<String> stack,String value){stack.addLast(value);while(stack.size()>50)stack.removeFirst();}
     private void remember(){try{push(undo,snapshot());redo.clear();}catch(Exception e){android.util.Log.e("Decomposer","History failed",e);}}
