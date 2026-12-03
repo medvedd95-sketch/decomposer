@@ -546,6 +546,10 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, -1, 1);
         labelParams.setMargins(dp(12), 0, dp(4), 0);
         card.addView(label, labelParams);
+        TextView count = text(done + "/" + total, 12, GRAY);
+        count.setSingleLine(true);
+        count.setContentDescription("Выполнено " + done + " из " + total);
+        card.addView(count, new LinearLayout.LayoutParams(-2, -1));
         TextView arrow = text("›", 28, BLUE);
         arrow.setGravity(Gravity.CENTER);
         card.addView(arrow, new LinearLayout.LayoutParams(dp(32), -1));
