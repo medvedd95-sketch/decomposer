@@ -74,7 +74,17 @@ public final class MainActivity extends Activity {
         if(active!=null && !roots.contains(active))active=null;
         if(active!=null || currentProject!=null || archiveView){TextView back=text("‹",32,WHITE);header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(54)));back.setOnClickListener(v->onBackPressed());}
         TextView title=text(active!=null?active.name:currentProject==null?(archiveView?"Архив проектов":"Декомпозитор"):projects.get(currentProject),23,WHITE); title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(54),1));
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         header.addView(historyArrow(false),new LinearLayout.LayoutParams(dp(48),dp(48)));header.addView(historyArrow(true),new LinearLayout.LayoutParams(dp(48),dp(48)));
+        ImageButton sync = new ImageButton(this);
+        sync.setBackgroundResource(android.R.drawable.list_selector_background);
+        sync.setImageResource(R.drawable.ic_sync);
+        sync.setScaleType(ImageView.ScaleType.CENTER);
+        sync.setContentDescription("Синхронизировать с Google Таблицей");
+        sync.setTooltipText("Синхронизация");
+        sync.setOnClickListener(v -> sheetsConnection.syncNow());
+        header.addView(sync, new LinearLayout.LayoutParams(dp(48), dp(48)));
         page.addView(header);
         List<Task> visibleRoots = currentProject == null ? activeProjectRoots() : projectRoots(currentProject);
         boolean showingWork = currentProject==null?workView:projectWorkView;
