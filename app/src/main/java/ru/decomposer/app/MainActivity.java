@@ -19,13 +19,17 @@ public final class MainActivity extends Activity {
     private final ArrayList<Task> roots = new ArrayList<>();
     private LinearLayout rows;
     private final ArrayDeque<String> undo=new ArrayDeque<>(), redo=new ArrayDeque<>();
+    private static final String DEFAULT_PROJECT = "f1c7d679-643c-4b13-8878-f69c4fe03719";
+    private final LinkedHashMap<String, String> projects = new LinkedHashMap<>();
+    private String currentProject;
+    private boolean projectWorkView;
     private Task active;
     private boolean workView=false;
     private long focusId=-1;
-    @Override public void onBackPressed(){if(active!=null){active=null;render();}else if(workView){workView=false;render();}else super.onBackPressed();}
+    @Override public void onBackPressed(){if(active!=null){active=null;render();}else if(currentProject!=null){currentProject=null;render();}else if(workView){workView=false;render();}else super.onBackPressed();}
     private long nextId = 1;
     private static class Task {
-        long id; String name; String comment=""; boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
+        long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
         Task(long id, String name) { this.id=id; this.name=name; }
     }
     @Override public void onCreate(Bundle b) { super.onCreate(b); getWindow().setStatusBarColor(BACK); getWindow().setNavigationBarColor(BACK); load(); render(); }
@@ -44,18 +48,20 @@ public final class MainActivity extends Activity {
         LinearLayout page=new LinearLayout(this); page.setOrientation(LinearLayout.VERTICAL);
         LinearLayout header=new LinearLayout(this); header.setGravity(Gravity.CENTER_VERTICAL); header.setPadding(dp(20),dp(12),dp(16),dp(12));
         if(active!=null && !roots.contains(active))active=null;
-        if(active!=null){TextView back=text("‹",32,WHITE);header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(54)));back.setOnClickListener(v->{active=null;render();});}
-        TextView title=text(active==null?"Декомпозитор":active.name,23,WHITE); title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(54),1));
+        if(active!=null || currentProject!=null){TextView back=text("‹",32,WHITE);header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(54)));back.setOnClickListener(v->onBackPressed());}
+        TextView title=text(active!=null?active.name:currentProject==null?"Декомпозитор":projects.get(currentProject),23,WHITE); title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(54),1));
         header.addView(historyArrow(false),new LinearLayout.LayoutParams(dp(48),dp(48)));header.addView(historyArrow(true),new LinearLayout.LayoutParams(dp(48),dp(48)));
         page.addView(header);
+        List<Task> visibleRoots = currentProject==null?roots:projectRoots(currentProject);
+        boolean showingWork = currentProject==null?workView:projectWorkView;
         if(active==null){LinearLayout tabs=new LinearLayout(this);tabs.setPadding(dp(14),0,dp(14),0);
-        TextView tree=text("Дерево задач",16,workView?GRAY:BLUE), work=text("В работе ("+workCount(roots)+")",16,workView?BLUE:GRAY);
+        TextView tree=text("Дерево задач",16,showingWork?GRAY:BLUE), work=text("В работе ("+workCount(visibleRoots)+")",16,showingWork?BLUE:GRAY);
         for(TextView tab:new TextView[]{tree,work}){tab.setGravity(Gravity.CENTER);tabs.addView(tab,new LinearLayout.LayoutParams(0,dp(48),1));}
-        tree.setOnClickListener(v->{workView=false;render();});work.setOnClickListener(v->{workView=true;render();});page.addView(tabs);}
+        tree.setOnClickListener(v->showWork(false));work.setOnClickListener(v->showWork(true));page.addView(tabs);}
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true);
         rows=new LinearLayout(this);rows.setPadding(dp(14),dp(8),dp(14),dp(84));rows.setOrientation(LinearLayout.VERTICAL);scroll.addView(rows,new FrameLayout.LayoutParams(-1,-2));
         page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));frame.addView(page);
-        TextView fab=text("+",36,WHITE);fab.setGravity(Gravity.CENTER);fab.setBackground(bg(BLUE,50));FrameLayout.LayoutParams fp=new FrameLayout.LayoutParams(dp(60),dp(60),Gravity.BOTTOM|Gravity.RIGHT);fp.setMargins(0,0,dp(24),dp(24));frame.addView(fab,fp);fab.setOnClickListener(v->edit(active,null));fab.setContentDescription("Добавить задачу");if((active==null && workView)||(active!=null&&active.permanent))fab.setVisibility(View.GONE);
+        TextView fab=text("+",36,WHITE);fab.setGravity(Gravity.CENTER);fab.setBackground(bg(BLUE,50));FrameLayout.LayoutParams fp=new FrameLayout.LayoutParams(dp(60),dp(60),Gravity.BOTTOM|Gravity.RIGHT);fp.setMargins(0,0,dp(24),dp(24));frame.addView(fab,fp);fab.setOnClickListener(v->{if(active==null&&currentProject==null)editProject(null);else edit(active,null);});fab.setContentDescription(active==null&&currentProject==null?"Добавить проект":"Добавить задачу");if((active==null && showingWork)||(active!=null&&active.permanent))fab.setVisibility(View.GONE);
         if(android.os.Build.VERSION.SDK_INT>=35) frame.setOnApplyWindowInsetsListener((v,insets)->{
             if(android.os.Build.VERSION.SDK_INT>=30){
                 android.graphics.Insets safe=insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
@@ -65,9 +71,28 @@ public final class MainActivity extends Activity {
         });
         setContentView(frame);
         if(android.os.Build.VERSION.SDK_INT>=35) frame.requestApplyInsets();
-        if(active==null && workView){if(workCount(roots)==0)rows.addView(text("Нет активных задач",16,GRAY));else for(Task root:roots)addWork(root,"",root);}
-        else if(roots.isEmpty()){TextView hint=text("Нажмите +, чтобы создать первую задачу",16,GRAY);hint.setGravity(Gravity.CENTER);rows.addView(hint,new LinearLayout.LayoutParams(-1,dp(150)));}
-        else if(active!=null)addRow(active,0);else for(Task task:roots)addProject(task);
+        if (active != null) {
+            addRow(active, 0);
+        } else if (showingWork && workCount(visibleRoots) == 0) {
+            rows.addView(text("Нет активных задач", 16, GRAY));
+        } else if (currentProject != null) {
+            for (Task root : visibleRoots) {
+                if (showingWork) addWork(root, "", root);
+                else addTreeCard(root);
+            }
+            if (visibleRoots.isEmpty()) rows.addView(text("Нажмите +, чтобы создать первую задачу", 16, GRAY));
+        } else {
+            for (Map.Entry<String, String> project : projects.entrySet()) {
+                List<Task> projectTasks = projectRoots(project.getKey());
+                if (showingWork && workCount(projectTasks) == 0) continue;
+                addProjectHeading(project.getKey(), project.getValue());
+                for (Task root : projectTasks) {
+                    if (showingWork) addWork(root, "", root);
+                    else addTreeCard(root);
+                }
+            }
+            if (projects.isEmpty()) rows.addView(text("Нажмите +, чтобы создать проект", 16, GRAY));
+        }
     }
     private int permanentColor(Task t){return t.done?BLUE:t.working?0xff22c55e:t.paused?0xfffbbf24:GRAY;}
     private TextView taskRing(Task t){if(!t.permanent)return progressRing(percent(t));int color=permanentColor(t);TextView v=text("∞",30,color);v.setGravity(Gravity.CENTER);GradientDrawable d=bg(CARD,50);d.setStroke(dp(3),color);v.setBackground(d);return v;}
@@ -92,7 +117,54 @@ public final class MainActivity extends Activity {
         });
         return ring;
     }
-    private void addProject(Task t){
+    private void showWork(boolean show) {
+        if (currentProject == null) workView = show;
+        else projectWorkView = show;
+        render();
+    }
+
+    private List<Task> projectRoots(String projectId) {
+        ArrayList<Task> result = new ArrayList<>();
+        for (Task root : roots) if (projectId.equals(root.projectId)) result.add(root);
+        return result;
+    }
+
+    private void addProjectHeading(String id, String name) {
+        TextView heading = text(name + "   ›", 18, WHITE);
+        heading.setTypeface(null, Typeface.BOLD);
+        heading.setPadding(dp(8), 0, dp(8), 0);
+        rows.addView(heading, new LinearLayout.LayoutParams(-1, dp(48)));
+        heading.setOnClickListener(v -> {
+            currentProject = id;
+            projectWorkView = workView;
+            render();
+        });
+        heading.setOnLongClickListener(v -> { editProject(id); return true; });
+    }
+
+    private void editProject(String id) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setHint("Название проекта");
+        if (id != null) input.setText(projects.get(id));
+        new AlertDialog.Builder(this).setTitle(id == null ? "Новый проект" : "Название проекта")
+            .setView(input).setNegativeButton("Отмена", null)
+            .setPositiveButton("Сохранить", (dialog, button) -> {
+                String name = input.getText().toString().trim();
+                if (name.isEmpty() || name.equals(projects.get(id))) return;
+                remember();
+                String key = id == null ? UUID.randomUUID().toString() : id;
+                projects.put(key, name);
+                if (id == null) {
+                    currentProject = key;
+                    projectWorkView = false;
+                }
+                save();
+                render();
+            }).show();
+    }
+
+    private void addTreeCard(Task t){
         LinearLayout card=new LinearLayout(this);card.setGravity(Gravity.CENTER_VERTICAL);card.setPadding(dp(8),dp(7),dp(8),dp(7));card.setBackground(bg(CARD,18));
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(67));lp.setMargins(0,dp(6),0,0);
         TextView ring=taskRing(t);card.addView(ring,new LinearLayout.LayoutParams(dp(47),dp(47)));
@@ -171,14 +243,51 @@ public final class MainActivity extends Activity {
     private void edit(Task parent,Task editing){if(parent!=null&&parent.permanent)return;EditText input=new EditText(this);input.setSingleLine(false);input.setTextColor(WHITE);input.setHintTextColor(GRAY);input.setHint("Название задачи");if(editing!=null)input.setText(editing.name);
         LinearLayout wrap=new LinearLayout(this);wrap.setOrientation(LinearLayout.VERTICAL);wrap.setPadding(dp(20),0,dp(20),0);wrap.addView(input,new LinearLayout.LayoutParams(-1,-2));
         EditText comment=new EditText(this);comment.setTextColor(WHITE);comment.setHintTextColor(GRAY);comment.setHint("Комментарий / пояснение");comment.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);comment.setMinLines(3);comment.setMaxLines(7);comment.setGravity(Gravity.TOP);if(editing!=null)comment.setText(editing.comment);wrap.addView(comment,new LinearLayout.LayoutParams(-1,-2));
-        new AlertDialog.Builder(this).setTitle(editing!=null?"Редактирование задачи":"Новая задача").setView(wrap).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",(d,w)->{String s=input.getText().toString().trim();if(s.isEmpty())return;if(editing!=null&&editing.name.equals(s)&&editing.comment.equals(comment.getText().toString()))return;remember();if(editing!=null){editing.name=s;editing.comment=comment.getText().toString();}else{Task n=new Task(nextId++,s);n.comment=comment.getText().toString();if(parent==null)roots.add(n);else{parent.children.add(n);parent.expanded=true;parent.done=false;}}save();render();}).show(); }
+        new AlertDialog.Builder(this).setTitle(editing!=null?"Редактирование задачи":"Новая задача").setView(wrap).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",(d,w)->{String s=input.getText().toString().trim();if(s.isEmpty())return;if(editing!=null&&editing.name.equals(s)&&editing.comment.equals(comment.getText().toString()))return;remember();if(editing!=null){editing.name=s;editing.comment=comment.getText().toString();}else{Task n=new Task(nextId++,s);n.comment=comment.getText().toString();if(parent==null){n.projectId=currentProject;roots.add(n);}else{parent.children.add(n);parent.expanded=true;parent.done=false;}}save();render();}).show(); }
     private void delete(Task t){AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Вы точно хотите удалить задачу?").setMessage(t.name+"\n\nЗадача и все её подзадачи будут удалены.").setNegativeButton("Нет",null).setPositiveButton("Да",(x,w)->{remember();remove(t,roots);save();render();}).create();dialog.show();dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xff22c55e);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xffff4545);}
     private boolean remove(Task t,List<Task> list){if(list.remove(t))return true;for(Task c:list)if(remove(t,c.children))return true;return false;}
     private boolean contains(Task a,Task b){if(a==b)return true;for(Task x:a.children)if(contains(x,b))return true;return false;}
-    private void move(Task t){ArrayList<Task> possible=new ArrayList<>();ArrayList<String> names=new ArrayList<>();names.add("В корень дерева");collect(roots,possible,names,t,0);new AlertDialog.Builder(this).setTitle("Переместить в...").setItems(names.toArray(new String[0]),(d,i)->{Task parent=i==0?null:possible.get(i-1);if(parent==null && roots.contains(t))return;remember();remove(t,roots);if(parent==null)roots.add(t);else{parent.children.add(t);parent.expanded=true;parent.done=false;}save();render();}).show();}
+    private void move(Task task) {
+        Task sourceRoot = null;
+        for (Task root : roots) if (contains(root, task)) { sourceRoot = root; break; }
+        if (sourceRoot == null) return;
+        String sourceProject = sourceRoot.projectId;
+        ArrayList<Task> parents = new ArrayList<>();
+        ArrayList<String> labels = new ArrayList<>();
+        ArrayList<String> destinations = new ArrayList<>();
+        for (Map.Entry<String, String> project : projects.entrySet()) {
+            if (task != sourceRoot || !project.getKey().equals(sourceProject)) {
+                parents.add(null);
+                labels.add("В корень проекта «" + project.getValue() + "»");
+                destinations.add(project.getKey());
+            }
+            int firstParent = parents.size();
+            collect(projectRoots(project.getKey()), parents, labels, task, 1);
+            for (int i = firstParent; i < parents.size(); i++) {
+                destinations.add(project.getKey());
+                labels.set(i, project.getValue() + " › " + labels.get(i).trim());
+            }
+        }
+        new AlertDialog.Builder(this).setTitle("Переместить в...")
+            .setItems(labels.toArray(new String[0]), (dialog, index) -> {
+                Task parent = parents.get(index);
+                remember();
+                remove(task, roots);
+                if (parent == null) {
+                    task.projectId = destinations.get(index);
+                    roots.add(task);
+                } else {
+                    parent.children.add(task);
+                    parent.expanded = true;
+                    parent.done = false;
+                }
+                save();
+                render();
+            }).show();
+    }
     private void collect(List<Task> list,List<Task> out,List<String> names,Task moving,int depth){for(Task t:list){if(contains(moving,t)||t.permanent)continue;out.add(t);StringBuilder indent=new StringBuilder();for(int n=0;n<Math.min(8,depth);n++)indent.append("  ");names.add(indent.toString()+t.name);collect(t.children,out,names,moving,depth+1);}}
-    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
-    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
+    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
+    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
     private View historyArrow(boolean forward){
         boolean enabled=!(forward?redo:undo).isEmpty();
         View v=new View(this){
@@ -190,18 +299,53 @@ public final class MainActivity extends Activity {
             }
         };v.setContentDescription(forward?"Вернуть действие":"Отменить действие");v.setEnabled(enabled);v.setOnClickListener(x->restoreHistory(forward));return v;
     }
-    private String snapshot() throws Exception{JSONArray a=new JSONArray();for(Task t:roots)a.put(toJson(t));return a.toString();}
+    private String snapshot() throws Exception {
+        JSONArray tasks = new JSONArray();
+        for (Task task : roots) tasks.put(toJson(task));
+        JSONArray projectList = new JSONArray();
+        for (Map.Entry<String, String> project : projects.entrySet()) {
+            projectList.put(new JSONObject().put("id", project.getKey()).put("name", project.getValue()));
+        }
+        return new JSONObject().put("projects", projectList).put("tasks", tasks).toString();
+    }
+
+    private void readSnapshot(String data) throws Exception {
+        LinkedHashMap<String, String> restoredProjects = new LinkedHashMap<>();
+        JSONArray tasks;
+        if (data.trim().startsWith("[")) {
+            tasks = new JSONArray(data);
+            if (tasks.length() > 0) restoredProjects.put(DEFAULT_PROJECT, "Мои задачи");
+        } else {
+            JSONObject state = new JSONObject(data);
+            JSONArray entries = state.getJSONArray("projects");
+            for (int i = 0; i < entries.length(); i++) {
+                JSONObject project = entries.getJSONObject(i);
+                restoredProjects.put(project.getString("id"), project.getString("name"));
+            }
+            tasks = state.getJSONArray("tasks");
+        }
+        ArrayList<Task> restoredTasks = new ArrayList<>();
+        for (int i = 0; i < tasks.length(); i++) {
+            Task task = fromJson(tasks.getJSONObject(i));
+            restoredProjects.putIfAbsent(task.projectId, "Мои задачи");
+            restoredTasks.add(task);
+        }
+        projects.clear();
+        projects.putAll(restoredProjects);
+        roots.clear();
+        roots.addAll(restoredTasks);
+    }
     private void push(ArrayDeque<String> stack,String value){stack.addLast(value);while(stack.size()>50)stack.removeFirst();}
     private void remember(){try{push(undo,snapshot());redo.clear();}catch(Exception e){android.util.Log.e("Decomposer","History failed",e);}}
     private void restoreHistory(boolean forward){ArrayDeque<String> source=forward?redo:undo,target=forward?undo:redo;if(source.isEmpty())return;
-        try{String current=snapshot();JSONArray a=new JSONArray(source.peekLast());ArrayList<Task> restored=new ArrayList<>();for(int i=0;i<a.length();i++)restored.add(fromJson(a.getJSONObject(i)));
-            long id=active==null?-1:active.id;source.removeLast();push(target,current);roots.clear();roots.addAll(restored);active=null;for(Task t:roots)if(t.id==id)active=t;focusId=-1;save();render();
+        try{String current=snapshot();readSnapshot(source.peekLast());
+            long id=active==null?-1:active.id;source.removeLast();push(target,current);if(!projects.containsKey(currentProject))currentProject=null;active=null;for(Task t:roots)if(t.id==id)active=t;focusId=-1;save();render();
         }catch(Exception e){android.util.Log.e("Decomposer","Restore failed",e);}
     }
-    private Task copyTask(Task t){Task n=new Task(nextId++,t.name);n.comment=t.comment;n.permanent=t.permanent;n.expanded=t.expanded;for(Task c:t.children)n.children.add(copyTask(c));return n;}
+    private Task copyTask(Task t){Task n=new Task(nextId++,t.name);n.projectId=t.projectId;n.comment=t.comment;n.permanent=t.permanent;n.expanded=t.expanded;for(Task c:t.children)n.children.add(copyTask(c));return n;}
     private List<Task> siblings(Task t,List<Task> list){if(list.contains(t))return list;for(Task c:list){List<Task> found=siblings(t,c.children);if(found!=null)return found;}return null;}
     private void duplicate(Task t){List<Task> list=siblings(t,roots);if(list==null)return;remember();list.add(list.indexOf(t)+1,copyTask(t));save();render();}
     private void readHistory(String key,ArrayDeque<String> stack)throws Exception{JSONArray a=new JSONArray(getPreferences(Context.MODE_PRIVATE).getString(key,"[]"));for(int i=0;i<a.length();i++)push(stack,a.getString(i));}
-    private void save(){try{for(Task t:roots)clearFinished(t);JSONArray a=new JSONArray();for(Task t:roots)a.put(toJson(t));getPreferences(Context.MODE_PRIVATE).edit().putString("tasks",a.toString()).putString("undo",new JSONArray(undo).toString()).putString("redo",new JSONArray(redo).toString()).apply();}catch(Exception e){android.util.Log.e("Decomposer","Save failed",e);}}
-    private void load(){try{String data=getPreferences(Context.MODE_PRIVATE).getString("tasks",null);if(data==null)return;JSONArray a=new JSONArray(data);for(int i=0;i<a.length();i++)roots.add(fromJson(a.getJSONObject(i)));readHistory("undo",undo);readHistory("redo",redo);}catch(Exception e){android.util.Log.e("Decomposer","Load failed",e);}}
+    private void save(){try{for(Task t:roots)clearFinished(t);getPreferences(Context.MODE_PRIVATE).edit().putString("projects_state",snapshot()).putString("undo",new JSONArray(undo).toString()).putString("redo",new JSONArray(redo).toString()).apply();}catch(Exception e){android.util.Log.e("Decomposer","Save failed",e);}}
+    private void load(){try{String data=getPreferences(Context.MODE_PRIVATE).getString("projects_state",null);if(data==null)data=getPreferences(Context.MODE_PRIVATE).getString("tasks",null);if(data==null)return;readSnapshot(data);readHistory("undo",undo);readHistory("redo",redo);}catch(Exception e){android.util.Log.e("Decomposer","Load failed",e);}}
 }
