@@ -617,12 +617,13 @@ final class SheetsConnection {
         try {
             JSONArray snapshot = activity.workingPreviewRows();
             java.util.Map<String, Integer> received = activity.receivedWorkingVersions();
+            java.util.Set<String> deleted = activity.workingDeletedIds();
             new AlertDialog.Builder(activity).setTitle("Отправить изменения задач?")
-                .setMessage("Приложение сверит версии задач, отправит правки и добавит новые подзадачи в рабочую таблицу. Перемещения, удаления и новые корневые задачи обрабатываются отдельно.")
+                .setMessage("Приложение сверит версии и отправит правки, новые подзадачи, перемещения, удаления и восстановления.")
                 .setNegativeButton("Отмена", (dialog, button) -> busy = false)
                 .setOnCancelListener(dialog -> busy = false)
                 .setPositiveButton("Отправить", (dialog, button) ->
-                    new Thread(() -> updateWorkingTasks(snapshot, token, received), "decomposer-working-update").start())
+                    new Thread(() -> updateWorkingTasks(snapshot, token, received, deleted), "decomposer-working-update").start())
                 .show();
         } catch (org.json.JSONException error) {
             finish("Не удалось подготовить локальные задачи.");
@@ -651,7 +652,8 @@ final class SheetsConnection {
             .put("rows", cellRows(new JSONArray().put(values))).put("fields", "userEnteredValue"));
     }
 
-    private void updateWorkingTasks(JSONArray snapshot, String token, java.util.Map<String, Integer> received) {
+    private void updateWorkingTasks(JSONArray snapshot, String token, java.util.Map<String, Integer> received,
+                                    java.util.Set<String> deleted) {
         String message;
         try {
             JSONArray[] cloud = readWorkingRows(token);
@@ -659,9 +661,6 @@ final class SheetsConnection {
             java.util.Map<String, JSONArray> remote = previewIndex(cloud[1]);
             if (!sameById(snapshot.getJSONArray(0), cloud[0], 2)) {
                 throw new IllegalArgumentException("Состав или названия проектов различаются. Запись остановлена.");
-            }
-            if (!local.keySet().containsAll(remote.keySet())) {
-                throw new IllegalArgumentException("На телефоне отсутствуют задачи из таблицы. Сначала получи изменения.");
             }
             previewIndex(cloud[2]);
             java.util.Map<String, JSONArray> latest = new java.util.HashMap<>();
@@ -676,48 +675,73 @@ final class SheetsConnection {
             }
             JSONArray requests = new JSONArray();
             JSONArray journal = new JSONArray();
+            java.util.Map<String, JSONArray> changedRows = new java.util.LinkedHashMap<>();
+            int movedCount = 0;
+            int deletedCount = 0;
+            int restoredCount = 0;
             for (int i = 0; i < cloud[1].length(); i++) {
                 JSONArray old = cloud[1].getJSONArray(i);
                 String id = old.getString(0);
                 JSONArray replacement = local.get(id);
                 JSONArray previous = latest.get(id);
                 int version = old.getInt(11);
+                boolean wasDeleted = old.optBoolean(12, false);
+                boolean shouldDelete = replacement == null;
+                if (shouldDelete && !wasDeleted && !deleted.contains(id)) {
+                    throw new IllegalArgumentException("На телефоне отсутствует задача из таблицы: " + old.optString(3));
+                }
+                if (shouldDelete && wasDeleted) continue;
                 if (previous != null && "ChatGPT".equals(previous.optString(6))
                     && received.getOrDefault(id, 0) < version) {
-                    throw new IllegalArgumentException("Сначала получи изменение из таблицы: " + replacement.optString(3));
+                    throw new IllegalArgumentException("Сначала получи изменение из таблицы: " + old.optString(3));
                 }
                 if (previous == null || version != previous.optInt(3, -1) + 1
-                    || old.optBoolean(12, true) || !previous.optString(6).equals(old.optString(14))) {
-                    throw new IllegalArgumentException("Конфликт версии: " + replacement.optString(3));
+                    || !previous.optString(6).equals(old.optString(14))) {
+                    throw new IllegalArgumentException("Конфликт версии: " + old.optString(3));
                 }
-                JSONObject expected = new JSONObject(previous.getString(4));
-                if (expected.has("after")) expected = expected.getJSONObject("after");
+                JSONObject recorded = new JSONObject(previous.getString(4));
+                if (wasDeleted != recorded.optBoolean("deletedAfter", false)) {
+                    throw new IllegalArgumentException("Признак удаления расходится с журналом: " + old.optString(3));
+                }
+                JSONObject expected = recorded.has("after") ? recorded.getJSONObject("after") : recorded;
                 JSONObject before = taskFields(old);
-                JSONObject after = taskFields(replacement);
+                JSONObject after = shouldDelete ? before : taskFields(replacement);
                 boolean changed = false;
                 for (String field : TASK_FIELDS) {
                     if ((!field.equals("progress") || expected.has(field))
                         && !before.optString(field).equals(expected.optString(field))) {
-                        throw new IllegalArgumentException("Задача изменена в таблице: " + replacement.optString(3));
+                        throw new IllegalArgumentException("Задача изменена в таблице: " + old.optString(3));
                     }
-                    boolean different = !before.optString(field).equals(after.optString(field));
-                    if (different && ("parentId".equals(field) || "treeId".equals(field)
-                        || "projectId".equals(field) || "order".equals(field))) {
-                        throw new IllegalArgumentException("Структура дерева изменилась: " + replacement.optString(3));
-                    }
-                    changed |= different;
+                    changed |= !before.optString(field).equals(after.optString(field));
                 }
-                if (!changed) continue;
+                if (!changed && wasDeleted == shouldDelete) continue;
+                boolean moved = !before.getString("parentId").equals(after.getString("parentId"))
+                    || !before.getString("treeId").equals(after.getString("treeId"))
+                    || !before.getString("projectId").equals(after.getString("projectId"))
+                    || before.getInt("order") != after.getInt("order");
+                String action;
+                if (shouldDelete) { action = "Удаление"; deletedCount++; }
+                else if (wasDeleted) { action = "Восстановление"; restoredCount++; }
+                else if (moved) { action = "Перемещение"; movedCount++; }
+                else action = "Редактирование";
                 String timestamp = Instant.now().toString();
-                String key = "task-update:" + id + ":" + version;
-                java.util.UUID operationId = java.util.UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
+                java.util.UUID operationId = java.util.UUID.nameUUIDFromBytes(("task-update:" + id + ":" + version)
+                    .getBytes(StandardCharsets.UTF_8));
                 requests.put(workingOperationMarker(operationId));
-                JSONArray fields = new JSONArray();
-                for (int column = 3; column <= 8; column++) fields.put(replacement.get(column));
-                requests.put(taskCellUpdate(i + 1, 3, fields));
-                requests.put(taskCellUpdate(i + 1, 10, new JSONArray().put(timestamp).put(version + 1)));
-                journal.put(new JSONArray().put(operationId.toString()).put(id).put("Редактирование").put(version)
-                    .put(new JSONObject().put("before", before).put("after", after).toString())
+                JSONArray next = new JSONArray((shouldDelete ? old : replacement).toString());
+                next.put(9, old.optString(9, "")).put(10, timestamp).put(11, version + 1)
+                    .put(12, shouldDelete).put(13, shouldDelete ? timestamp : "").put(14, "Android")
+                    .put(15, shouldDelete ? old.optString(15, "") : replacement.optString(15, ""));
+                JSONArray cells = new JSONArray();
+                for (int column = 1; column < 16; column++) {
+                    if (next.isNull(column)) cells.put("");
+                    else cells.put(next.get(column));
+                }
+                requests.put(taskCellUpdate(i + 1, 1, cells));
+                changedRows.put(id, next);
+                journal.put(new JSONArray().put(operationId.toString()).put(id).put(action).put(version)
+                    .put(new JSONObject().put("before", before).put("after", after)
+                        .put("deletedBefore", wasDeleted).put("deletedAfter", shouldDelete).toString())
                     .put(timestamp).put("Android").put("Применена"));
             }
             JSONArray newTasks = new JSONArray();
@@ -737,6 +761,7 @@ final class SheetsConnection {
                 JSONArray storedRow = new JSONArray(row.toString());
                 storedRow.put(10, timestamp).put(11, 1).put(14, "Android");
                 newTasks.put(storedRow);
+                changedRows.put(id, storedRow);
                 requests.put(workingOperationMarker(operationId));
                 journal.put(new JSONArray().put(operationId.toString()).put(id).put("Создание").put(0)
                     .put(taskFields(storedRow).toString()).put(timestamp).put("Android").put("Применена"));
@@ -761,14 +786,18 @@ final class SheetsConnection {
                     JSONArray operation = journal.getJSONArray(i);
                     JSONArray stored = savedJournal.get(operation.getString(0));
                     JSONArray task = savedTasks.get(operation.getString(1));
+                    JSONArray expected = changedRows.get(operation.getString(1));
                     if (stored != null && task != null && operation.getString(4).equals(stored.optString(4))
                         && task.optInt(11, -1) == operation.getInt(3) + 1
-                        && taskFields(local.get(task.getString(0))).toString().equals(taskFields(task).toString())) {
+                        && expected.optBoolean(12) == task.optBoolean(12)
+                        && taskFields(expected).toString().equals(taskFields(task).toString())) {
                         verified++;
                     }
                 }
                 message = verified == journal.length() ? "Отправка подтверждена. Добавлено подзадач: "
-                    + newTasks.length() + ". Обновлено задач: " + (verified - newTasks.length()) + "."
+                    + newTasks.length() + ". Перемещено или переупорядочено: " + movedCount
+                    + ". Удалено: " + deletedCount + ". Восстановлено: " + restoredCount
+                    + ". Других правок: " + (verified - newTasks.length() - movedCount - deletedCount - restoredCount) + "."
                     : "Google принял запрос, но часть изменений не подтвердилась при перечитывании.";
             }
         } catch (IllegalArgumentException error) {

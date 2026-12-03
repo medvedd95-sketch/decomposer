@@ -18,6 +18,7 @@ public final class MainActivity extends Activity {
     private final SheetsConnection sheetsConnection = new SheetsConnection(this);
     private static final int BACK = Color.rgb(8,10,14), CARD = Color.rgb(25,29,36), BLUE = Color.rgb(21,127,255), WHITE = Color.WHITE, GRAY = Color.rgb(148,155,167);
     private final ArrayList<Task> roots = new ArrayList<>();
+    private final Map<String, Integer> locallyDeleted = new LinkedHashMap<>();
     private LinearLayout rows;
     private final ArrayDeque<String> undo=new ArrayDeque<>(), redo=new ArrayDeque<>();
     private static final String DEFAULT_PROJECT = "f1c7d679-643c-4b13-8878-f69c4fe03719";
@@ -127,7 +128,7 @@ public final class MainActivity extends Activity {
     }
 
     Map<String, Integer> receivedWorkingVersions() {
-        Map<String, Integer> result = new HashMap<>();
+        Map<String, Integer> result = new HashMap<>(locallyDeleted);
         workingTasksById().forEach((id, task) -> result.put(id, task.receivedVersion));
         return result;
     }
@@ -647,7 +648,30 @@ public final class MainActivity extends Activity {
         LinearLayout wrap=new LinearLayout(this);wrap.setOrientation(LinearLayout.VERTICAL);wrap.setPadding(dp(20),0,dp(20),0);wrap.addView(input,new LinearLayout.LayoutParams(-1,-2));
         EditText comment=new EditText(this);comment.setTextColor(WHITE);comment.setHintTextColor(GRAY);comment.setHint("Комментарий / пояснение");comment.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);comment.setMinLines(3);comment.setMaxLines(7);comment.setGravity(Gravity.TOP);if(editing!=null)comment.setText(editing.comment);wrap.addView(comment,new LinearLayout.LayoutParams(-1,-2));
         new AlertDialog.Builder(this).setTitle(editing!=null?"Редактирование задачи":"Новая задача").setView(wrap).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",(d,w)->{String s=input.getText().toString().trim();if(s.isEmpty())return;if(editing!=null&&editing.name.equals(s)&&editing.comment.equals(comment.getText().toString()))return;remember();if(editing!=null){editing.name=s;editing.comment=comment.getText().toString();}else{Task n=new Task(nextId++,s);n.cloudTaskId=UUID.randomUUID().toString();n.comment=comment.getText().toString();if(parent==null){n.projectId=currentProject;roots.add(n);}else{parent.children.add(n);parent.expanded=true;parent.done=false;}}save();render();}).show(); }
-    private void delete(Task t){AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Вы точно хотите удалить задачу?").setMessage(t.name+"\n\nЗадача и все её подзадачи будут удалены.").setNegativeButton("Нет",null).setPositiveButton("Да",(x,w)->{remember();remove(t,roots);save();render();}).create();dialog.show();dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xff22c55e);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xffff4545);}
+    Set<String> workingDeletedIds() {
+        return new LinkedHashSet<>(locallyDeleted.keySet());
+    }
+
+    private void markLocalDeletion(Task task) {
+        for (Task root : roots) {
+            if (isWorkingProject(root.projectId, projects.get(root.projectId)) && contains(root, task)) {
+                recordDeletedBranch(task, root.projectId);
+                return;
+            }
+        }
+    }
+
+    private void recordDeletedBranch(Task task, String projectId) {
+        locallyDeleted.put(exportTaskId(projectId, task), task.receivedVersion);
+        for (Task child : task.children) recordDeletedBranch(child, projectId);
+    }
+
+    private void preserveBranchIds(Task task, String projectId) {
+        if (task.cloudTaskId.isEmpty()) task.cloudTaskId = exportTaskId(projectId, task);
+        for (Task child : task.children) preserveBranchIds(child, projectId);
+    }
+
+    private void delete(Task t){AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Вы точно хотите удалить задачу?").setMessage(t.name+"\n\nЗадача и все её подзадачи будут удалены.").setNegativeButton("Нет",null).setPositiveButton("Да",(x,w)->{remember();markLocalDeletion(t);remove(t,roots);save();render();}).create();dialog.show();dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(0xff22c55e);dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(0xffff4545);}
     private boolean remove(Task t,List<Task> list){if(list.remove(t))return true;for(Task c:list)if(remove(t,c.children))return true;return false;}
     private boolean contains(Task a,Task b){if(a==b)return true;for(Task x:a.children)if(contains(x,b))return true;return false;}
     private void move(Task task) {
@@ -675,6 +699,7 @@ public final class MainActivity extends Activity {
             .setItems(labels.toArray(new String[0]), (dialog, index) -> {
                 Task parent = parents.get(index);
                 remember();
+                preserveBranchIds(task, sourceProject);
                 remove(task, roots);
                 if (parent == null) {
                     task.projectId = destinations.get(index);
@@ -709,12 +734,14 @@ public final class MainActivity extends Activity {
         for (Map.Entry<String, String> project : projects.entrySet()) {
             projectList.put(new JSONObject().put("id", project.getKey()).put("name", project.getValue()));
         }
-        return new JSONObject().put("projects", projectList).put("tasks", tasks).toString();
+        return new JSONObject().put("projects", projectList).put("tasks", tasks)
+            .put("locallyDeleted", new JSONObject(locallyDeleted)).toString();
     }
 
     private void readSnapshot(String data) throws Exception {
         LinkedHashMap<String, String> restoredProjects = new LinkedHashMap<>();
         JSONArray tasks;
+        JSONObject deleted = null;
         if (data.trim().startsWith("[")) {
             tasks = new JSONArray(data);
             if (tasks.length() > 0) restoredProjects.put(DEFAULT_PROJECT, "Мои задачи");
@@ -726,6 +753,7 @@ public final class MainActivity extends Activity {
                 restoredProjects.put(project.getString("id"), project.getString("name"));
             }
             tasks = state.getJSONArray("tasks");
+            deleted = state.optJSONObject("locallyDeleted");
         }
         boolean splitLegacyProject = "Мои задачи".equals(restoredProjects.get(DEFAULT_PROJECT));
         ArrayList<Task> restoredTasks = new ArrayList<>();
@@ -751,6 +779,13 @@ public final class MainActivity extends Activity {
         }
         roots.clear();
         roots.addAll(restoredTasks);
+        locallyDeleted.clear();
+        if (deleted != null) {
+            for (Iterator<String> keys = deleted.keys(); keys.hasNext();) {
+                String id = keys.next();
+                locallyDeleted.put(id, deleted.optInt(id, 0));
+            }
+        }
     }
 
     private String migrationNamespace() {
