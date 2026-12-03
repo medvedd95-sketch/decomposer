@@ -40,10 +40,11 @@ final class SheetsConnection {
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final MainActivity activity;
     private boolean busy;
-    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST }
+    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS }
     private Action action = Action.CHECK;
     private String testToken;
     private String exportProjectId;
+    private String statusTaskId;
 
     SheetsConnection(MainActivity activity) {
         this.activity = activity;
@@ -52,24 +53,31 @@ final class SheetsConnection {
     void save(Bundle state) {
         state.putString("sheets_action", action.name());
         state.putString("sheets_export_project", exportProjectId);
+        state.putString("sheets_status_task", statusTaskId);
     }
 
     void restore(Bundle state) {
         if (state != null) {
             action = Action.valueOf(state.getString("sheets_action", Action.CHECK.name()));
             exportProjectId = state.getString("sheets_export_project");
+            statusTaskId = state.getString("sheets_status_task");
         }
     }
 
     void connect() {
         if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект"};
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
             .setItems(options, (dialog, index) -> {
                 Action selected = Action.values()[index];
                 if (selected == Action.EXPORT_TEST) {
                     activity.chooseExportProject(id -> {
                         exportProjectId = id;
+                        authorize(selected);
+                    });
+                } else if (selected == Action.SEND_TEST_STATUS) {
+                    activity.chooseTaskForStatusTest(id -> {
+                        statusTaskId = id;
                         authorize(selected);
                     });
                 } else {
@@ -83,7 +91,7 @@ final class SheetsConnection {
         if (busy) return;
         busy = true;
         action = requestedAction;
-        if ((action == Action.READ_TEST || action == Action.EXPORT_TEST || action == Action.IMPORT_TEST) && testToken != null) {
+        if (action != Action.CHECK && action != Action.CREATE_TEST && testToken != null) {
             runCheck(action, testToken);
             return;
         }
@@ -126,6 +134,11 @@ final class SheetsConnection {
     }
 
     private void runCheck(Action requestedAction, String token) {
+        if (requestedAction == Action.SEND_TEST_STATUS) {
+            String id = statusTaskId;
+            new Thread(() -> sendTestStatus(id, token), "decomposer-sheets-status").start();
+            return;
+        }
         if (requestedAction == Action.IMPORT_TEST) {
             new Thread(() -> importProject(token), "decomposer-sheets-import").start();
             return;
@@ -348,6 +361,66 @@ final class SheetsConnection {
         } catch (IOException | org.json.JSONException error) {
             activity.runOnUiThread(() -> finish("Не удалось прочитать выгрузку из тестовой таблицы."));
         }
+    }
+
+    private void sendTestStatus(String id, String token) {
+        String message;
+        try {
+            JSONArray rows = readExport(token).getJSONObject(1).getJSONArray("values");
+            int index = findExportRow(rows, id);
+            JSONArray row = rows.getJSONArray(index);
+            if (!"Обычная".equals(row.optString(5)) || row.optInt(8, -1) != 0
+                || row.optBoolean(12, true)) {
+                throw new IllegalArgumentException("Для проверки нужна обычная активная задача с прогрессом 0%.");
+            }
+            for (int i = 0; i < rows.length(); i++) {
+                if (id.equals(rows.getJSONArray(i).optString(2))) {
+                    throw new IllegalArgumentException("Задача в таблице содержит подзадачи.");
+                }
+            }
+            String previous = row.optString(6);
+            if ("Не начата".equals(previous)) {
+                // One header row and a zero-based index in the returned data rows.
+                JSONObject start = new JSONObject().put("sheetId", 202)
+                    .put("rowIndex", index + 1).put("columnIndex", 6);
+                JSONObject cell = new JSONObject().put("userEnteredValue",
+                    new JSONObject().put("stringValue", "В работе"));
+                JSONObject update = new JSONObject().put("start", start)
+                    .put("rows", new JSONArray().put(new JSONObject().put("values", new JSONArray().put(cell))))
+                    .put("fields", "userEnteredValue");
+                requestJson(API + TEST_SHEET_ID + ":batchUpdate", token,
+                    new JSONObject().put("requests", new JSONArray().put(new JSONObject().put("updateCells", update))));
+            } else if (!"В работе".equals(previous)) {
+                throw new IllegalArgumentException("Статус в таблице изменился. Строка не перезаписана.");
+            }
+            JSONArray saved = readExport(token).getJSONObject(1).getJSONArray("values");
+            JSONArray verified = saved.getJSONArray(findExportRow(saved, id));
+            if (!"В работе".equals(verified.optString(6))) {
+                throw new IllegalArgumentException("Не удалось подтвердить записанный статус.");
+            }
+            message = "Статус проверен в таблице: «В работе».\n" + verified.optString(3);
+        } catch (HttpError error) {
+            if (error.status == 401) activity.runOnUiThread(() -> testToken = null);
+            message = "Ошибка тестовой записи HTTP " + error.status + ".";
+        } catch (IllegalArgumentException error) {
+            message = error.getMessage();
+        } catch (IOException | org.json.JSONException error) {
+            message = "Не удалось подтвердить статус в тестовой таблице.";
+        }
+        String result = message;
+        activity.runOnUiThread(() -> finish(result));
+    }
+
+    private static int findExportRow(JSONArray rows, String id) throws org.json.JSONException {
+        int index = -1;
+        for (int i = 0; i < rows.length(); i++) {
+            if (id != null && id.equals(rows.getJSONArray(i).optString(0))) {
+                if (index >= 0) throw new IllegalArgumentException("ID задачи в таблице повторяется.");
+                index = i;
+            }
+        }
+        if (index < 0) throw new IllegalArgumentException("Задача с этим ID не найдена в тестовой таблице.");
+        return index;
     }
 
     private static JSONObject exportUpdate(int sheetId, int columns, JSONArray source)
