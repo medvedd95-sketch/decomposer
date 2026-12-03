@@ -15,6 +15,7 @@ import org.json.JSONObject;
 import java.util.*;
 
 public final class MainActivity extends Activity {
+    private final SheetsConnection sheetsConnection = new SheetsConnection(this);
     private static final int BACK = Color.rgb(8,10,14), CARD = Color.rgb(25,29,36), BLUE = Color.rgb(21,127,255), WHITE = Color.WHITE, GRAY = Color.rgb(148,155,167);
     private final ArrayList<Task> roots = new ArrayList<>();
     private LinearLayout rows;
@@ -58,6 +59,13 @@ public final class MainActivity extends Activity {
         TextView tree=text("Дерево задач",16,showingWork?GRAY:BLUE), work=text("В работе ("+workCount(visibleRoots)+")",16,showingWork?BLUE:GRAY);
         for(TextView tab:new TextView[]{tree,work}){tab.setGravity(Gravity.CENTER);tabs.addView(tab,new LinearLayout.LayoutParams(0,dp(48),1));}
         tree.setOnClickListener(v->showWork(false));work.setOnClickListener(v->showWork(true));page.addView(tabs);}
+        if (active == null && currentProject == null && !showingWork) {
+            TextView sheetLink = text("Проверить Google Таблицу", 14, BLUE);
+            sheetLink.setPadding(dp(20), 0, dp(20), 0);
+            sheetLink.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
+            page.addView(sheetLink, new LinearLayout.LayoutParams(-1, dp(48)));
+            sheetLink.setOnClickListener(v -> sheetsConnection.connect());
+        }
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true);
         rows=new LinearLayout(this);rows.setPadding(dp(14),dp(8),dp(14),dp(84));rows.setOrientation(LinearLayout.VERTICAL);scroll.addView(rows,new FrameLayout.LayoutParams(-1,-2));
         page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));frame.addView(page);
@@ -93,6 +101,11 @@ public final class MainActivity extends Activity {
             }
             if (projects.isEmpty()) rows.addView(text("Нажмите +, чтобы создать проект", 16, GRAY));
         }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, android.content.Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        sheetsConnection.onActivityResult(requestCode, resultCode, data);
     }
     private int permanentColor(Task t){return t.done?BLUE:t.working?0xff22c55e:t.paused?0xfffbbf24:GRAY;}
     private TextView taskRing(Task t){if(!t.permanent)return progressRing(percent(t));int color=permanentColor(t);TextView v=text("∞",30,color);v.setGravity(Gravity.CENTER);GradientDrawable d=bg(CARD,50);d.setStroke(dp(3),color);v.setBackground(d);return v;}
