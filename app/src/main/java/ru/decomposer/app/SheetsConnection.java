@@ -40,7 +40,7 @@ final class SheetsConnection {
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final MainActivity activity;
     private boolean busy;
-    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS, PREVIEW }
+    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS, PREVIEW, INITIAL_UPLOAD }
     private Action action = Action.CHECK;
     private String testToken;
     private String exportProjectId;
@@ -66,7 +66,7 @@ final class SheetsConnection {
 
     void connect() {
         if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации"};
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации", "Первая выгрузка в рабочую таблицу"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
             .setItems(options, (dialog, index) -> {
                 Action selected = Action.values()[index];
@@ -134,10 +134,14 @@ final class SheetsConnection {
     }
 
     private static boolean isWorkingAction(Action action) {
-        return action == Action.CHECK || action == Action.PREVIEW;
+        return action == Action.CHECK || action == Action.PREVIEW || action == Action.INITIAL_UPLOAD;
     }
 
     private void runCheck(Action requestedAction, String token) {
+        if (requestedAction == Action.INITIAL_UPLOAD) {
+            confirmInitialUpload(token);
+            return;
+        }
         if (requestedAction == Action.PREVIEW) {
             try {
                 JSONArray local = activity.workingPreviewRows();
@@ -438,6 +442,14 @@ final class SheetsConnection {
 
     private static JSONObject exportUpdate(int sheetId, int columns, JSONArray source)
         throws org.json.JSONException {
+        JSONObject range = new JSONObject().put("sheetId", sheetId)
+            .put("startRowIndex", 1).put("endRowIndex", 1000)
+            .put("startColumnIndex", 0).put("endColumnIndex", columns);
+        return new JSONObject().put("updateCells", new JSONObject().put("range", range)
+            .put("rows", cellRows(source)).put("fields", "userEnteredValue"));
+    }
+
+    private static JSONArray cellRows(JSONArray source) throws org.json.JSONException {
         JSONArray rows = new JSONArray();
         for (int i = 0; i < source.length(); i++) {
             JSONArray cells = new JSONArray();
@@ -452,11 +464,7 @@ final class SheetsConnection {
             }
             rows.put(new JSONObject().put("values", cells));
         }
-        JSONObject range = new JSONObject().put("sheetId", sheetId)
-            .put("startRowIndex", 1).put("endRowIndex", 1000)
-            .put("startColumnIndex", 0).put("endColumnIndex", columns);
-        return new JSONObject().put("updateCells", new JSONObject().put("range", range)
-            .put("rows", rows).put("fields", "userEnteredValue"));
+        return rows;
     }
 
     private static boolean matchesRows(JSONArray expected, JSONObject result, int columns)
@@ -477,19 +485,10 @@ final class SheetsConnection {
     private void previewWorkingTable(JSONArray local, String token) {
         String message;
         try {
-            Uri endpoint = Uri.parse(API + SHEET_ID + "/values:batchGet").buildUpon()
-                .appendQueryParameter("ranges", "'Проекты'!A:B")
-                .appendQueryParameter("ranges", "'Задачи'!A:P")
-                .appendQueryParameter("ranges", "'Журнал операций'!A:H")
-                .appendQueryParameter("valueRenderOption", "UNFORMATTED_VALUE").build();
-            JSONObject response = requestJson(endpoint.toString(), token, null);
-            if (!SHEET_ID.equals(response.optString("spreadsheetId"))) {
-                throw new IllegalArgumentException("Google вернул другую таблицу.");
-            }
-            JSONArray ranges = response.getJSONArray("valueRanges");
-            JSONArray cloudProjects = checkedRows(ranges.getJSONObject(0), "ID проекта", 1, "Название");
-            JSONArray cloudTasks = checkedRows(ranges.getJSONObject(1), "ID задачи", 15, "ID проекта");
-            JSONArray journal = checkedRows(ranges.getJSONObject(2), "ID операции", 7, "Результат");
+            JSONArray[] cloud = readWorkingRows(token);
+            JSONArray cloudProjects = cloud[0];
+            JSONArray cloudTasks = cloud[1];
+            JSONArray journal = cloud[2];
             String projects = comparePreviewRows(local.getJSONArray(0), cloudProjects, 1, new int[]{1});
             String tasks = comparePreviewRows(local.getJSONArray(1), cloudTasks, 3,
                 new int[]{1, 2, 3, 4, 5, 6, 7, 8, 12, 15});
@@ -507,6 +506,121 @@ final class SheetsConnection {
         }
         String report = message;
         activity.runOnUiThread(() -> finish(report));
+    }
+
+    private JSONArray[] readWorkingRows(String token) throws IOException, org.json.JSONException {
+        Uri endpoint = Uri.parse(API + SHEET_ID + "/values:batchGet").buildUpon()
+            .appendQueryParameter("ranges", "'Проекты'!A:B")
+            .appendQueryParameter("ranges", "'Задачи'!A:P")
+            .appendQueryParameter("ranges", "'Журнал операций'!A:H")
+            .appendQueryParameter("valueRenderOption", "UNFORMATTED_VALUE").build();
+        JSONObject response = requestJson(endpoint.toString(), token, null);
+        if (!SHEET_ID.equals(response.optString("spreadsheetId"))) {
+            throw new IllegalArgumentException("Google вернул другую таблицу.");
+        }
+        JSONArray ranges = response.getJSONArray("valueRanges");
+        return new JSONArray[]{
+            checkedRows(ranges.getJSONObject(0), "ID проекта", 1, "Название"),
+            checkedRows(ranges.getJSONObject(1), "ID задачи", 15, "ID проекта"),
+            checkedRows(ranges.getJSONObject(2), "ID операции", 7, "Результат")
+        };
+    }
+
+    private void confirmInitialUpload(String token) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        try {
+            JSONArray snapshot = activity.workingPreviewRows();
+            int projects = snapshot.getJSONArray(0).length();
+            int tasks = snapshot.getJSONArray(1).length();
+            if (projects == 0) {
+                finish("На телефоне нет рабочих проектов для выгрузки.");
+                return;
+            }
+            new AlertDialog.Builder(activity).setTitle("Первая выгрузка")
+                .setMessage("В рабочую таблицу «Декомпозитор» будут записаны проекты (" + projects
+                    + ") и задачи (" + tasks + "). Выгрузка начнётся только при пустых рабочих листах.")
+                .setNegativeButton("Отмена", (dialog, button) -> busy = false)
+                .setOnCancelListener(dialog -> busy = false)
+                .setPositiveButton("Выгрузить", (dialog, button) ->
+                    new Thread(() -> initialUpload(snapshot, token), "decomposer-initial-upload").start())
+                .show();
+        } catch (org.json.JSONException error) {
+            finish("Не удалось подготовить рабочие проекты к выгрузке.");
+        }
+    }
+
+    private void initialUpload(JSONArray snapshot, String token) {
+        String message;
+        try {
+            JSONArray projects = snapshot.getJSONArray(0);
+            JSONArray tasks = snapshot.getJSONArray(1);
+            previewIndex(projects);
+            previewIndex(tasks);
+            JSONArray[] cloud = readWorkingRows(token);
+            if (cloud[0].length() != 0 || cloud[1].length() != 0 || cloud[2].length() != 0) {
+                throw new IllegalArgumentException("В рабочей таблице уже есть данные. Новая запись не выполнялась.");
+            }
+            JSONArray journal = new JSONArray();
+            String timestamp = Instant.now().toString();
+            for (int i = 0; i < tasks.length(); i++) {
+                JSONArray task = tasks.getJSONArray(i);
+                task.put(10, timestamp).put(11, 1).put(14, "Android");
+                JSONObject fields = new JSONObject().put("treeId", task.getString(1))
+                    .put("parentId", task.getString(2)).put("name", task.getString(3))
+                    .put("comment", task.getString(4)).put("type", task.getString(5))
+                    .put("status", task.getString(6)).put("order", task.getInt(7))
+                    .put("projectId", task.getString(15));
+                String id = task.getString(0);
+                String operationId = java.util.UUID.nameUUIDFromBytes(("initial-upload:" + id)
+                    .getBytes(StandardCharsets.UTF_8)).toString();
+                journal.put(new JSONArray().put(operationId).put(id).put("Создание").put(0)
+                    .put(fields.toString()).put(timestamp).put("Android").put("Применена"));
+            }
+            // A fixed metadata ID prevents overlapping first uploads from this app.
+            JSONObject marker = new JSONObject().put("metadataId", 702215041)
+                .put("metadataKey", "decomposer_initial_upload").put("metadataValue", "1")
+                .put("location", new JSONObject().put("spreadsheet", true)).put("visibility", "DOCUMENT");
+            JSONArray requests = new JSONArray().put(new JSONObject().put("createDeveloperMetadata",
+                new JSONObject().put("developerMetadata", marker))).put(appendInitialRows(107, projects));
+            if (tasks.length() > 0) {
+                requests.put(appendInitialRows(101, tasks)).put(appendInitialRows(102, journal));
+            }
+            requestJson(API + SHEET_ID + ":batchUpdate", token, new JSONObject().put("requests", requests));
+            JSONArray[] saved = readWorkingRows(token);
+            boolean verified = sameById(projects, saved[0], 2) && sameById(tasks, saved[1], 16)
+                && sameById(journal, saved[2], 8);
+            message = verified ? "Первая выгрузка подтверждена. Проектов: " + projects.length()
+                + ". Задач: " + tasks.length() + ". Записей в журнале: " + journal.length() + "."
+                : "Google принял запись, но проверка выявила расхождение. Повторную выгрузку не запускай.";
+        } catch (IllegalArgumentException error) {
+            message = error.getMessage();
+        } catch (IOException | org.json.JSONException error) {
+            message = "Первую выгрузку не удалось подтвердить"
+                + (error instanceof HttpError ? " (HTTP " + ((HttpError) error).status + ")" : "")
+                + ". Сначала проверь данные через предпросмотр.";
+        }
+        String report = message;
+        activity.runOnUiThread(() -> finish(report));
+    }
+
+    private static JSONObject appendInitialRows(int sheetId, JSONArray rows) throws org.json.JSONException {
+        return new JSONObject().put("appendCells", new JSONObject().put("sheetId", sheetId)
+            .put("rows", cellRows(rows)).put("fields", "userEnteredValue"));
+    }
+
+    private static boolean sameById(JSONArray expected, JSONArray actual, int columns)
+        throws org.json.JSONException {
+        java.util.Map<String, JSONArray> index = previewIndex(actual);
+        if (index.size() != expected.length()) return false;
+        for (int i = 0; i < expected.length(); i++) {
+            JSONArray row = expected.getJSONArray(i);
+            JSONArray stored = index.get(row.getString(0));
+            if (stored == null) return false;
+            for (int j = 0; j < columns; j++) {
+                if (!row.optString(j, "").equals(stored.optString(j, ""))) return false;
+            }
+        }
+        return true;
     }
 
     private static JSONArray checkedRows(JSONObject range, String firstHeader, int lastIndex, String lastHeader)
