@@ -40,7 +40,7 @@ final class SheetsConnection {
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final MainActivity activity;
     private boolean busy;
-    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS, PREVIEW, INITIAL_UPLOAD, UPDATE_WORKING }
+    private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS, PREVIEW, INITIAL_UPLOAD, UPDATE_WORKING, PULL_WORKING }
     private Action action = Action.CHECK;
     private String testToken;
     private String exportProjectId;
@@ -66,7 +66,7 @@ final class SheetsConnection {
 
     void connect() {
         if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации", "Первая выгрузка в рабочую таблицу", "Отправить изменения задач"};
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации", "Первая выгрузка в рабочую таблицу", "Отправить изменения задач", "Получить изменения из рабочей таблицы"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
             .setItems(options, (dialog, index) -> {
                 Action selected = Action.values()[index];
@@ -134,10 +134,15 @@ final class SheetsConnection {
     }
 
     private static boolean isWorkingAction(Action action) {
-        return action == Action.CHECK || action == Action.PREVIEW || action == Action.INITIAL_UPLOAD || action == Action.UPDATE_WORKING;
+        return action == Action.CHECK || action == Action.PREVIEW || action == Action.INITIAL_UPLOAD || action == Action.UPDATE_WORKING || action == Action.PULL_WORKING;
     }
 
     private void runCheck(Action requestedAction, String token) {
+        if (requestedAction == Action.PULL_WORKING) {
+            java.util.Map<String, Integer> versions = activity.receivedWorkingVersions();
+            new Thread(() -> pullWorkingTasks(token, versions), "decomposer-working-pull").start();
+            return;
+        }
         if (requestedAction == Action.UPDATE_WORKING) {
             confirmWorkingUpdate(token);
             return;
@@ -611,12 +616,13 @@ final class SheetsConnection {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         try {
             JSONArray snapshot = activity.workingPreviewRows();
+            java.util.Map<String, Integer> received = activity.receivedWorkingVersions();
             new AlertDialog.Builder(activity).setTitle("Отправить изменения задач?")
                 .setMessage("Приложение сверит версии задач и отправит изменения названий, комментариев, типов и статусов. Для изменения состава проектов или дерева нужна отдельная синхронизация.")
                 .setNegativeButton("Отмена", (dialog, button) -> busy = false)
                 .setOnCancelListener(dialog -> busy = false)
                 .setPositiveButton("Отправить", (dialog, button) ->
-                    new Thread(() -> updateWorkingTasks(snapshot, token), "decomposer-working-update").start())
+                    new Thread(() -> updateWorkingTasks(snapshot, token, received), "decomposer-working-update").start())
                 .show();
         } catch (org.json.JSONException error) {
             finish("Не удалось подготовить локальные задачи.");
@@ -645,7 +651,7 @@ final class SheetsConnection {
             .put("rows", cellRows(new JSONArray().put(values))).put("fields", "userEnteredValue"));
     }
 
-    private void updateWorkingTasks(JSONArray snapshot, String token) {
+    private void updateWorkingTasks(JSONArray snapshot, String token, java.util.Map<String, Integer> received) {
         String message;
         try {
             JSONArray[] cloud = readWorkingRows(token);
@@ -658,7 +664,8 @@ final class SheetsConnection {
             java.util.Map<String, JSONArray> latest = new java.util.HashMap<>();
             for (int i = 0; i < cloud[2].length(); i++) {
                 JSONArray operation = cloud[2].getJSONArray(i);
-                if (!"Применена".equals(operation.optString(7)) || !"Android".equals(operation.optString(6))
+                if (!"Применена".equals(operation.optString(7))
+                    || !("Android".equals(operation.optString(6)) || "ChatGPT".equals(operation.optString(6)))
                     || !remote.containsKey(operation.optString(1))) {
                     throw new IllegalArgumentException("В журнале есть внешняя или необработанная операция. Запись остановлена.");
                 }
@@ -672,8 +679,12 @@ final class SheetsConnection {
                 JSONArray replacement = local.get(id);
                 JSONArray previous = latest.get(id);
                 int version = old.getInt(11);
+                if (previous != null && "ChatGPT".equals(previous.optString(6))
+                    && received.getOrDefault(id, 0) < version) {
+                    throw new IllegalArgumentException("Сначала получи изменение из таблицы: " + replacement.optString(3));
+                }
                 if (previous == null || version != previous.optInt(3, -1) + 1
-                    || old.optBoolean(12, true) || !"Android".equals(old.optString(14))) {
+                    || old.optBoolean(12, true) || !previous.optString(6).equals(old.optString(14))) {
                     throw new IllegalArgumentException("Конфликт версии: " + replacement.optString(3));
                 }
                 JSONObject expected = new JSONObject(previous.getString(4));
@@ -748,6 +759,79 @@ final class SheetsConnection {
         }
         String report = message;
         activity.runOnUiThread(() -> finish(report));
+    }
+
+    private void pullWorkingTasks(String token, java.util.Map<String, Integer> received) {
+        try {
+            JSONArray[] data = readWorkingRows(token);
+            java.util.Map<String, JSONArray> cloud = previewIndex(data[1]);
+            previewIndex(data[2]);
+            java.util.Map<String, java.util.List<JSONArray>> operations = new java.util.LinkedHashMap<>();
+            java.util.Map<String, Integer> latestVersions = new java.util.HashMap<>();
+            for (int i = 0; i < data[2].length(); i++) {
+                JSONArray op = data[2].getJSONArray(i);
+                if (!"Применена".equals(op.optString(7))) continue;
+                String id = op.getString(1);
+                int version = op.getInt(3) + 1;
+                latestVersions.merge(id, version, Math::max);
+                if (!"ChatGPT".equals(op.optString(6)) || version <= received.getOrDefault(id, 0)) continue;
+                if (!"Редактирование".equals(op.optString(2))) {
+                    throw new IllegalArgumentException("Журнал содержит неподдерживаемое изменение структуры.");
+                }
+                operations.computeIfAbsent(id, ignored -> new java.util.ArrayList<>()).add(op);
+            }
+            for (java.util.Map.Entry<String, java.util.List<JSONArray>> entry : operations.entrySet()) {
+                String id = entry.getKey();
+                JSONArray task = cloud.get(id);
+                java.util.List<JSONArray> history = entry.getValue();
+                history.sort(java.util.Comparator.comparingInt(op -> op.optInt(3)));
+                JSONObject last = null;
+                int version = -1;
+                for (JSONArray op : history) {
+                    JSONObject change = new JSONObject(op.getString(4));
+                    JSONObject before = change.getJSONObject("before");
+                    JSONObject after = change.getJSONObject("after");
+                    if (last != null && (version != op.getInt(3)
+                        || !last.getString("name").equals(before.getString("name"))
+                        || !last.getString("comment").equals(before.getString("comment")))) {
+                        throw new IllegalArgumentException("В журнале нарушена цепочка версий задачи.");
+                    }
+                    if (after.getString("name").trim().isEmpty()) {
+                        throw new IllegalArgumentException("В журнале есть пустое название задачи.");
+                    }
+                    for (String field : TASK_FIELDS) {
+                        if (!"name".equals(field) && !"comment".equals(field)
+                            && !before.getString(field).equals(after.getString(field))) {
+                            throw new IllegalArgumentException("Для загрузки пока поддерживаются название и комментарий.");
+                        }
+                    }
+                    last = after;
+                    version = op.getInt(3) + 1;
+                }
+                if (task == null || task.optBoolean(12, true) || task.optInt(11, -1) != version
+                    || latestVersions.getOrDefault(id, -1) != version || !"ChatGPT".equals(task.optString(14))) {
+                    throw new IllegalArgumentException("Версия задачи в таблице не совпадает с журналом.");
+                }
+                JSONObject current = taskFields(task);
+                for (String field : TASK_FIELDS) {
+                    if (!current.getString(field).equals(last.getString(field))) {
+                        throw new IllegalArgumentException("Строка задачи расходится с журналом: " + task.optString(3));
+                    }
+                }
+            }
+            activity.runOnUiThread(() -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                try {
+                    finish(activity.applyWorkingChanges(operations, cloud));
+                } catch (org.json.JSONException error) {
+                    finish("Не удалось разобрать правки из журнала.");
+                }
+            });
+        } catch (IOException | org.json.JSONException | IllegalArgumentException error) {
+            String message = error instanceof IllegalArgumentException ? error.getMessage()
+                : "Не удалось прочитать изменения из рабочей таблицы.";
+            activity.runOnUiThread(() -> finish(message));
+        }
     }
 
     private static JSONObject appendInitialRows(int sheetId, JSONArray rows) throws org.json.JSONException {

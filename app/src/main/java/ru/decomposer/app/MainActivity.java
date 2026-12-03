@@ -30,7 +30,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(active!=null){active=null;render();}else if(currentProject!=null){currentProject=null;render();}else if(workView){workView=false;render();}else super.onBackPressed();}
     private long nextId = 1;
     private static class Task {
-        long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; String testSheetId=""; String exportedTaskId="";
+        long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; String testSheetId=""; String exportedTaskId=""; int receivedVersion;
         boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
         Task(long id, String name) { this.id=id; this.name=name; }
     }
@@ -126,13 +126,103 @@ public final class MainActivity extends Activity {
             .setNegativeButton("Отмена", null).show();
     }
 
+    Map<String, Integer> receivedWorkingVersions() {
+        Map<String, Integer> result = new HashMap<>();
+        workingTasksById().forEach((id, task) -> result.put(id, task.receivedVersion));
+        return result;
+    }
+
+    private Map<String, Task> workingTasksById() {
+        Map<String, Task> result = new HashMap<>();
+        for (Task root : roots) {
+            if (!isWorkingProject(root.projectId, projects.get(root.projectId))) continue;
+            ArrayDeque<Task> pending = new ArrayDeque<>();
+            pending.add(root);
+            while (!pending.isEmpty()) {
+                Task task = pending.removeFirst();
+                result.put(exportTaskId(root.projectId, task), task);
+                pending.addAll(task.children);
+            }
+        }
+        return result;
+    }
+
+    private boolean isWorkingProject(String id, String name) {
+        return name != null && !"f6158423-63a9-4c54-8805-52f080b19cbb".equals(id)
+            && !name.startsWith("Тестовый импорт: ");
+    }
+
+    String applyWorkingChanges(Map<String, List<JSONArray>> operations, Map<String, JSONArray> cloud)
+        throws org.json.JSONException {
+        Map<String, Task> local = workingTasksById();
+        List<Runnable> staged = new ArrayList<>();
+        List<String> conflicts = new ArrayList<>();
+        int count = 0;
+        for (Map.Entry<String, List<JSONArray>> entry : operations.entrySet()) {
+            String id = entry.getKey();
+            Task task = local.get(id);
+            JSONArray remote = cloud.get(id);
+            String label = task == null ? remote == null ? id : remote.optString(3, id) : task.name;
+            if (task == null || remote == null) {
+                conflicts.add(label + " (задача отсутствует)");
+                continue;
+            }
+            List<JSONArray> history = entry.getValue();
+            history.sort(Comparator.comparingInt(op -> op.optInt(3)));
+            String name = task.name;
+            String comment = task.comment;
+            int version = task.receivedVersion;
+            boolean conflict = false;
+            for (JSONArray operation : history) {
+                int newVersion = operation.getInt(3) + 1;
+                if (newVersion <= version) continue;
+                JSONObject change = new JSONObject(operation.getString(4));
+                JSONObject before = change.getJSONObject("before");
+                JSONObject after = change.getJSONObject("after");
+                String oldName = before.getString("name");
+                String newName = after.getString("name");
+                String oldComment = before.getString("comment");
+                String newComment = after.getString("comment");
+                if ((!oldName.equals(newName) && !name.equals(oldName) && !name.equals(newName))
+                    || (!oldComment.equals(newComment) && !comment.equals(oldComment) && !comment.equals(newComment))) {
+                    conflict = true;
+                    break;
+                }
+                if (!oldName.equals(newName)) name = newName;
+                if (!oldComment.equals(newComment)) comment = newComment;
+                version = newVersion;
+            }
+            if (conflict) {
+                conflicts.add(label);
+                continue;
+            }
+            if (version == task.receivedVersion) continue;
+            String nextName = name;
+            String nextComment = comment;
+            int nextVersion = version;
+            if (!task.name.equals(nextName) || !task.comment.equals(nextComment)) count++;
+            staged.add(() -> {
+                task.name = nextName;
+                task.comment = nextComment;
+                task.receivedVersion = nextVersion;
+            });
+        }
+        if (!staged.isEmpty()) {
+            remember();
+            staged.forEach(Runnable::run);
+            save();
+            render();
+        }
+        return "Обновлено задач: " + count + "."
+            + (conflicts.isEmpty() ? "" : "\nКонфликты: " + String.join(", ", conflicts));
+    }
+
     JSONArray workingPreviewRows() throws org.json.JSONException {
         JSONArray projectRows = new JSONArray();
         JSONArray taskRows = new JSONArray();
         for (Map.Entry<String, String> project : projects.entrySet()) {
             String id = project.getKey();
-            if ("f6158423-63a9-4c54-8805-52f080b19cbb".equals(id)
-                || project.getValue().startsWith("Тестовый импорт: ")) continue;
+            if (!isWorkingProject(id, project.getValue())) continue;
             JSONArray snapshot = exportProjectRows(id);
             projectRows.put(snapshot.getJSONArray(0));
             JSONArray tasks = snapshot.getJSONArray(1);
@@ -551,8 +641,8 @@ public final class MainActivity extends Activity {
             }).show();
     }
     private void collect(List<Task> list,List<Task> out,List<String> names,Task moving,int depth){for(Task t:list){if(contains(moving,t)||t.permanent)continue;out.add(t);StringBuilder indent=new StringBuilder();for(int n=0;n<Math.min(8,depth);n++)indent.append("  ");names.add(indent.toString()+t.name);collect(t.children,out,names,moving,depth+1);}}
-    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);if(!t.exportedTaskId.isEmpty())o.put("exportedTaskId",t.exportedTaskId);if(!t.testSheetId.isEmpty())o.put("testSheetId",t.testSheetId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
-    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.exportedTaskId=o.optString("exportedTaskId","");t.testSheetId=o.optString("testSheetId","");t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
+    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);if(t.receivedVersion>0)o.put("receivedVersion",t.receivedVersion);if(!t.exportedTaskId.isEmpty())o.put("exportedTaskId",t.exportedTaskId);if(!t.testSheetId.isEmpty())o.put("testSheetId",t.testSheetId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
+    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.receivedVersion=o.optInt("receivedVersion",0);t.exportedTaskId=o.optString("exportedTaskId","");t.testSheetId=o.optString("testSheetId","");t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
     private View historyArrow(boolean forward){
         boolean enabled=!(forward?redo:undo).isEmpty();
         View v=new View(this){
