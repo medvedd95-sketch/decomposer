@@ -158,7 +158,7 @@ public final class MainActivity extends Activity {
         int[] colors={0xff4ade80,0xfffbbf24,0xff22c55e,BLUE,0xffc084fc,0xffff4545,0xff22c55e};
         LinearLayout menu=new LinearLayout(this);menu.setOrientation(LinearLayout.VERTICAL);menu.setPadding(dp(16),dp(8),dp(16),dp(12));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(t.name).setView(menu).create();
-        for(int i=0;i<labels.length;i++){final int action=i==5?6:i==6?5:i;if(action==0&&t.permanent||action==6&&!t.children.isEmpty())continue;LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
+        for(int i=0;i<labels.length;i++){final int action=i;if(action==0&&t.permanent||action==6&&!t.children.isEmpty())continue;LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
             View icon=new View(this){final android.graphics.Paint p=new android.graphics.Paint(3);
                 @Override protected void onDraw(android.graphics.Canvas c){c.save();c.translate(getWidth()/2f,getHeight()/2f);c.scale(dp(22)/24f,dp(22)/24f);p.setColor(colors[action]);p.setStrokeWidth(1.8f);p.setStrokeCap(android.graphics.Paint.Cap.ROUND);p.setStrokeJoin(android.graphics.Paint.Join.ROUND);p.setStyle(android.graphics.Paint.Style.STROKE);
                     if(action==3){c.drawRoundRect(-9,-4,4,9,3,3,p);c.drawLine(-4,-7,-4,-9,p);c.drawRoundRect(-4,-10,9,3,3,3,p);}
