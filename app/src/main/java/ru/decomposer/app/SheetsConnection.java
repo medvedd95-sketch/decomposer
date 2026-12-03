@@ -618,7 +618,7 @@ final class SheetsConnection {
             JSONArray snapshot = activity.workingPreviewRows();
             java.util.Map<String, Integer> received = activity.receivedWorkingVersions();
             new AlertDialog.Builder(activity).setTitle("Отправить изменения задач?")
-                .setMessage("Приложение сверит версии задач и отправит изменения названий, комментариев, типов и статусов. Для изменения состава проектов или дерева нужна отдельная синхронизация.")
+                .setMessage("Приложение сверит версии задач, отправит правки и добавит новые подзадачи в рабочую таблицу. Перемещения, удаления и новые корневые задачи обрабатываются отдельно.")
                 .setNegativeButton("Отмена", (dialog, button) -> busy = false)
                 .setOnCancelListener(dialog -> busy = false)
                 .setPositiveButton("Отправить", (dialog, button) ->
@@ -657,8 +657,11 @@ final class SheetsConnection {
             JSONArray[] cloud = readWorkingRows(token);
             java.util.Map<String, JSONArray> local = previewIndex(snapshot.getJSONArray(1));
             java.util.Map<String, JSONArray> remote = previewIndex(cloud[1]);
-            if (!sameById(snapshot.getJSONArray(0), cloud[0], 2) || !local.keySet().equals(remote.keySet())) {
-                throw new IllegalArgumentException("Состав задач или проектов различается. Запись остановлена.");
+            if (!sameById(snapshot.getJSONArray(0), cloud[0], 2)) {
+                throw new IllegalArgumentException("Состав или названия проектов различаются. Запись остановлена.");
+            }
+            if (!local.keySet().containsAll(remote.keySet())) {
+                throw new IllegalArgumentException("На телефоне отсутствуют задачи из таблицы. Сначала получи изменения.");
             }
             previewIndex(cloud[2]);
             java.util.Map<String, JSONArray> latest = new java.util.HashMap<>();
@@ -708,12 +711,7 @@ final class SheetsConnection {
                 String timestamp = Instant.now().toString();
                 String key = "task-update:" + id + ":" + version;
                 java.util.UUID operationId = java.util.UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
-                int markerId = (operationId.hashCode() & 0x3fffffff) + 1;
-                JSONObject marker = new JSONObject().put("metadataId", markerId)
-                    .put("metadataKey", "decomposer_update").put("metadataValue", operationId.toString())
-                    .put("location", new JSONObject().put("spreadsheet", true)).put("visibility", "DOCUMENT");
-                requests.put(new JSONObject().put("createDeveloperMetadata",
-                    new JSONObject().put("developerMetadata", marker)));
+                requests.put(workingOperationMarker(operationId));
                 JSONArray fields = new JSONArray();
                 for (int column = 3; column <= 8; column++) fields.put(replacement.get(column));
                 requests.put(taskCellUpdate(i + 1, 3, fields));
@@ -722,6 +720,28 @@ final class SheetsConnection {
                     .put(new JSONObject().put("before", before).put("after", after).toString())
                     .put(timestamp).put("Android").put("Применена"));
             }
+            JSONArray newTasks = new JSONArray();
+            for (java.util.Map.Entry<String, JSONArray> entry : local.entrySet()) {
+                String id = entry.getKey();
+                if (remote.containsKey(id)) continue;
+                JSONArray row = entry.getValue();
+                String parentId = row.optString(2, "");
+                JSONArray parent = local.get(parentId);
+                if (parent == null || "Постоянная".equals(parent.optString(5))
+                    || !row.optString(1).equals(parent.optString(1))) {
+                    throw new IllegalArgumentException("Нужна новая подзадача в существующем дереве: " + row.optString(3));
+                }
+                java.util.UUID operationId = java.util.UUID.nameUUIDFromBytes(("task-create:" + id)
+                    .getBytes(StandardCharsets.UTF_8));
+                String timestamp = Instant.now().toString();
+                JSONArray storedRow = new JSONArray(row.toString());
+                storedRow.put(10, timestamp).put(11, 1).put(14, "Android");
+                newTasks.put(storedRow);
+                requests.put(workingOperationMarker(operationId));
+                journal.put(new JSONArray().put(operationId.toString()).put(id).put("Создание").put(0)
+                    .put(taskFields(storedRow).toString()).put(timestamp).put("Android").put("Применена"));
+            }
+            if (newTasks.length() > 0) requests.put(appendInitialRows(101, newTasks));
             if (journal.length() == 0) {
                 message = "Изменений задач для отправки нет.";
             } else {
@@ -747,7 +767,8 @@ final class SheetsConnection {
                         verified++;
                     }
                 }
-                message = verified == journal.length() ? "Обновление подтверждено. Задач: " + verified + "."
+                message = verified == journal.length() ? "Отправка подтверждена. Добавлено подзадач: "
+                    + newTasks.length() + ". Обновлено задач: " + (verified - newTasks.length()) + "."
                     : "Google принял запрос, но часть изменений не подтвердилась при перечитывании.";
             }
         } catch (IllegalArgumentException error) {
@@ -759,6 +780,16 @@ final class SheetsConnection {
         }
         String report = message;
         activity.runOnUiThread(() -> finish(report));
+    }
+
+    private static JSONObject workingOperationMarker(java.util.UUID operationId)
+        throws org.json.JSONException {
+        int markerId = (operationId.hashCode() & 0x3fffffff) + 1;
+        JSONObject marker = new JSONObject().put("metadataId", markerId)
+            .put("metadataKey", "decomposer_update").put("metadataValue", operationId.toString())
+            .put("location", new JSONObject().put("spreadsheet", true)).put("visibility", "DOCUMENT");
+        return new JSONObject().put("createDeveloperMetadata",
+            new JSONObject().put("developerMetadata", marker));
     }
 
     private void pullWorkingTasks(String token, java.util.Map<String, Integer> received) {
