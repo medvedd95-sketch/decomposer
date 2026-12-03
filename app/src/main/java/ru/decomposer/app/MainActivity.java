@@ -36,6 +36,15 @@ public final class MainActivity extends Activity {
         Task(long id, String name) { this.id=id; this.name=name; }
     }
     @Override public void onCreate(Bundle b) { super.onCreate(b); sheetsConnection.restore(b); getWindow().setStatusBarColor(BACK); getWindow().setNavigationBarColor(BACK); load(); render(); }
+    @Override protected void onResume() {
+        super.onResume();
+        sheetsConnection.onResume();
+    }
+
+    @Override protected void onPause() {
+        sheetsConnection.onPause();
+        super.onPause();
+    }
     @Override protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         sheetsConnection.save(state);
@@ -810,6 +819,6 @@ public final class MainActivity extends Activity {
     private List<Task> siblings(Task t,List<Task> list){if(list.contains(t))return list;for(Task c:list){List<Task> found=siblings(t,c.children);if(found!=null)return found;}return null;}
     private void duplicate(Task t){List<Task> list=siblings(t,roots);if(list==null)return;remember();list.add(list.indexOf(t)+1,copyTask(t));save();render();}
     private void readHistory(String key,ArrayDeque<String> stack)throws Exception{JSONArray a=new JSONArray(getPreferences(Context.MODE_PRIVATE).getString(key,"[]"));for(int i=0;i<a.length();i++)push(stack,a.getString(i));}
-    private void save(){try{for(Task t:roots)clearFinished(t);getPreferences(Context.MODE_PRIVATE).edit().putString("projects_state",snapshot()).putString("undo",new JSONArray(undo).toString()).putString("redo",new JSONArray(redo).toString()).apply();}catch(Exception e){android.util.Log.e("Decomposer","Save failed",e);}}
+    private void save(){try{for(Task t:roots)clearFinished(t);getPreferences(Context.MODE_PRIVATE).edit().putString("projects_state",snapshot()).putString("undo",new JSONArray(undo).toString()).putString("redo",new JSONArray(redo).toString()).apply();sheetsConnection.onLocalSave();}catch(Exception e){android.util.Log.e("Decomposer","Save failed",e);}}
     private void load(){try{String data=getPreferences(Context.MODE_PRIVATE).getString("projects_state",null);if(data==null)data=getPreferences(Context.MODE_PRIVATE).getString("tasks",null);if(data==null)return;readSnapshot(data);readHistory("undo",undo);readHistory("redo",redo);}catch(Exception e){android.util.Log.e("Decomposer","Load failed",e);}}
 }

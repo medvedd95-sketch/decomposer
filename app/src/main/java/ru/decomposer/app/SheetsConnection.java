@@ -40,6 +40,17 @@ final class SheetsConnection {
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final MainActivity activity;
     private boolean busy;
+    private boolean foreground;
+    private boolean automatic;
+    private boolean syncPending;
+    private boolean applyingWorkingPull;
+    private boolean pickerPending;
+    private boolean pickerAttempted;
+    private String authorizationAccount;
+    private String lastAutomaticError;
+    private String lastWorkingSnapshot;
+    private final android.os.Handler scheduler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable syncAutomatically = this::startAutomaticSync;
     private enum Action { CHECK, CREATE_TEST, READ_TEST, EXPORT_TEST, IMPORT_TEST, SEND_TEST_STATUS, PREVIEW, INITIAL_UPLOAD, UPDATE_WORKING, PULL_WORKING }
     private Action action = Action.CHECK;
     private String testToken;
@@ -54,6 +65,8 @@ final class SheetsConnection {
         state.putString("sheets_action", action.name());
         state.putString("sheets_export_project", exportProjectId);
         state.putString("sheets_status_task", statusTaskId);
+        state.putBoolean("sheets_picker_pending", pickerPending);
+        state.putBoolean("sheets_picker_attempted", pickerAttempted);
     }
 
     void restore(Bundle state) {
@@ -61,12 +74,19 @@ final class SheetsConnection {
             action = Action.valueOf(state.getString("sheets_action", Action.CHECK.name()));
             exportProjectId = state.getString("sheets_export_project");
             statusTaskId = state.getString("sheets_status_task");
+            pickerPending = state.getBoolean("sheets_picker_pending");
+            pickerAttempted = state.getBoolean("sheets_picker_attempted");
+            busy = pickerPending;
         }
     }
 
     void connect() {
-        if (busy) return;
-        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации", "Первая выгрузка в рабочую таблицу", "Отправить изменения задач", "Получить изменения из рабочей таблицы"};
+        if (busy) {
+            android.widget.Toast.makeText(activity, "Проверка Google Таблицы уже выполняется.",
+                android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] options = {"Подключить рабочую таблицу", "Создать тестовую задачу", "Загрузить тестовую задачу в дерево", "Выгрузить проект в тестовую таблицу", "Импортировать выгруженный проект", "Отправить статус одной тестовой задачи", "Предпросмотр рабочей синхронизации", "Первая выгрузка в рабочую таблицу", "Отправить изменения задач", "Получить изменения из рабочей таблицы"};
         new AlertDialog.Builder(activity).setTitle("Google Таблица")
             .setItems(options, (dialog, index) -> {
                 Action selected = Action.values()[index];
@@ -87,17 +107,106 @@ final class SheetsConnection {
             .setNegativeButton("Отмена", null).show();
     }
 
+    void onResume() {
+        foreground = true;
+        lastWorkingSnapshot = workingFingerprint();
+        requestAutomaticSync(1200);
+    }
+
+    void onPause() {
+        foreground = false;
+        scheduler.removeCallbacks(syncAutomatically);
+    }
+
+    void onLocalSave() {
+        if (!workingLinked()) return;
+        String snapshot = workingFingerprint();
+        boolean changed = snapshot == null || !snapshot.equals(lastWorkingSnapshot);
+        lastWorkingSnapshot = snapshot;
+        if (changed && !applyingWorkingPull) requestAutomaticSync(1800);
+    }
+
+    private String workingFingerprint() {
+        try {
+            return activity.workingPreviewRows().toString() + activity.workingDeletedIds();
+        } catch (org.json.JSONException error) {
+            return null;
+        }
+    }
+
+    private android.content.SharedPreferences connectionPreferences() {
+        return activity.getSharedPreferences("sheets_connection", android.content.Context.MODE_PRIVATE);
+    }
+
+    private boolean workingLinked() {
+        return connectionPreferences().getBoolean("working_linked", false);
+    }
+
+    private void requestAutomaticSync(long delay) {
+        if (!workingLinked()) return;
+        syncPending = true;
+        schedulePending(delay);
+    }
+
+    private void schedulePending(long delay) {
+        if (!foreground || busy || !syncPending) return;
+        scheduler.removeCallbacks(syncAutomatically);
+        scheduler.postDelayed(syncAutomatically, delay);
+    }
+
+    private void startAutomaticSync() {
+        if (!foreground || busy || !syncPending || activity.isFinishing() || activity.isDestroyed()) return;
+        syncPending = false;
+        automatic = true;
+        busy = true;
+        action = Action.PULL_WORKING;
+        authorizeWorkingSilently();
+    }
+
     private void authorize(Action requestedAction) {
         if (busy) return;
         busy = true;
         action = requestedAction;
-        if (!isWorkingAction(action) && action != Action.CREATE_TEST && testToken != null) {
+        pickerAttempted = false;
+        if (isWorkingAction(action)) {
+            authorizeWorkingSilently();
+        } else if (action != Action.CREATE_TEST && testToken != null) {
             runCheck(action, testToken);
-            return;
+        } else {
+            authorizePicker();
         }
-        AuthorizationRequest request = AuthorizationRequest.builder()
+    }
+
+    private AuthorizationRequest.Builder baseAuthorizationRequest() {
+        return AuthorizationRequest.builder()
             .setRequestedScopes(Collections.singletonList(new Scope(DRIVE_FILE)))
-            .setOptOutIncludingGrantedScopes(true)
+            .setOptOutIncludingGrantedScopes(true);
+    }
+
+    private void authorizeWorkingSilently() {
+        AuthorizationRequest.Builder builder = baseAuthorizationRequest();
+        String accountName = connectionPreferences().getString("working_account", "");
+        if (!accountName.isEmpty()) builder.setAccount(new android.accounts.Account(accountName, "com.google"));
+        Identity.getAuthorizationClient(activity).authorize(builder.build())
+            .addOnSuccessListener(result -> {
+                if (activity.isFinishing() || activity.isDestroyed()) return;
+                if (result.hasResolution() || result.getAccessToken() == null) {
+                    if (automatic) finish("Для синхронизации снова подключи рабочую таблицу.");
+                    else authorizePicker();
+                } else {
+                    handleAuthorization(result);
+                }
+            })
+            .addOnFailureListener(error -> {
+                boolean networkError = error instanceof ApiException && ((ApiException) error).getStatusCode() == 7;
+                if (!automatic && action == Action.CHECK && !networkError) authorizePicker();
+                else finishWorkingAttempt(authorizationError(error), networkError);
+            });
+    }
+
+    private void authorizePicker() {
+        pickerAttempted = true;
+        AuthorizationRequest request = baseAuthorizationRequest()
             .setPrompt(AuthorizationRequest.Prompt.CONSENT | AuthorizationRequest.Prompt.SELECT_ACCOUNT)
             .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER, "true")
             .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_MIMETYPES, SHEET_MIME)
@@ -110,6 +219,7 @@ final class SheetsConnection {
     }
 
     private void handleAuthorization(AuthorizationResult result) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
         if (result.hasResolution()) {
             PendingIntent pending = result.getPendingIntent();
             if (pending == null) {
@@ -117,6 +227,7 @@ final class SheetsConnection {
                 return;
             }
             try {
+                pickerPending = true;
                 activity.startIntentSenderForResult(pending.getIntentSender(), REQUEST_AUTHORIZATION,
                     null, 0, 0, 0);
             } catch (IntentSender.SendIntentException error) {
@@ -129,7 +240,12 @@ final class SheetsConnection {
             finish("Google не предоставил доступ к таблице.");
             return;
         }
-        if (!isWorkingAction(action)) testToken = token;
+        if (action == Action.CHECK) {
+            com.google.android.gms.auth.api.signin.GoogleSignInAccount account = result.toGoogleSignInAccount();
+            authorizationAccount = account == null ? null : account.getEmail();
+        } else if (!isWorkingAction(action)) {
+            testToken = token;
+        }
         runCheck(action, token);
     }
 
@@ -185,7 +301,26 @@ final class SheetsConnection {
         new Thread(() -> {
             if (requestedAction == Action.CHECK) {
                 String message = checkHeaders(token);
-                activity.runOnUiThread(() -> finish(message));
+                activity.runOnUiThread(() -> {
+                    if (message.startsWith("Таблица подключена.")) {
+                        android.content.SharedPreferences.Editor settings = connectionPreferences().edit()
+                            .putBoolean("working_linked", true);
+                        if (authorizationAccount != null && !authorizationAccount.isEmpty()) {
+                            settings.putString("working_account", authorizationAccount);
+                        } else if (pickerAttempted) {
+                            settings.remove("working_account");
+                        }
+                        settings.apply();
+                        lastWorkingSnapshot = workingFingerprint();
+                        lastAutomaticError = null;
+                        finish("Рабочая таблица подключена. Автосинхронизация включена.");
+                        requestAutomaticSync(1200);
+                    } else if (!pickerAttempted && (message.contains("HTTP 403") || message.contains("HTTP 404"))) {
+                        authorizePicker();
+                    } else {
+                        finish(message);
+                    }
+                });
             } else {
                 testExchange(requestedAction, token);
             }
@@ -194,6 +329,7 @@ final class SheetsConnection {
 
     void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode != REQUEST_AUTHORIZATION) return;
+        pickerPending = false;
         if (resultCode != Activity.RESULT_OK || data == null) {
             finish("Подключение отменено или Google не подтвердил доступ.");
             return;
@@ -655,6 +791,7 @@ final class SheetsConnection {
     private void updateWorkingTasks(JSONArray snapshot, String token, java.util.Map<String, Integer> received,
                                     java.util.Set<String> deleted) {
         String message;
+        boolean retry = false;
         try {
             JSONArray[] cloud = readWorkingRows(token);
             java.util.Map<String, JSONArray> local = previewIndex(snapshot.getJSONArray(1));
@@ -803,12 +940,14 @@ final class SheetsConnection {
         } catch (IllegalArgumentException error) {
             message = error.getMessage();
         } catch (IOException | org.json.JSONException error) {
+            retry = error instanceof IOException && !(error instanceof HttpError);
             message = "Отправку не удалось подтвердить"
                 + (error instanceof HttpError ? " (HTTP " + ((HttpError) error).status + ")" : "")
                 + ". Проверь рабочую таблицу через предпросмотр.";
         }
         String report = message;
-        activity.runOnUiThread(() -> finish(report));
+        boolean retryOnConnection = retry;
+        activity.runOnUiThread(() -> finishWorkingAttempt(report, retryOnConnection));
     }
 
     private static JSONObject workingOperationMarker(java.util.UUID operationId)
@@ -914,7 +1053,18 @@ final class SheetsConnection {
             activity.runOnUiThread(() -> {
                 if (activity.isFinishing() || activity.isDestroyed()) return;
                 try {
-                    finish(activity.applyWorkingChanges(operations, cloud, creations));
+                    applyingWorkingPull = true;
+                    String summary;
+                    try {
+                        summary = activity.applyWorkingChanges(operations, cloud, creations);
+                    } finally {
+                        applyingWorkingPull = false;
+                    }
+                    if (automatic && !summary.contains("Конфликты:")) {
+                        sendAutomatically(token);
+                    } else {
+                        finish(summary);
+                    }
                 } catch (org.json.JSONException error) {
                     finish("Не удалось разобрать правки из журнала.");
                 }
@@ -922,7 +1072,20 @@ final class SheetsConnection {
         } catch (IOException | org.json.JSONException | IllegalArgumentException error) {
             String message = error instanceof IllegalArgumentException ? error.getMessage()
                 : "Не удалось прочитать изменения из рабочей таблицы.";
-            activity.runOnUiThread(() -> finish(message));
+            boolean retry = error instanceof IOException && !(error instanceof HttpError);
+            activity.runOnUiThread(() -> finishWorkingAttempt(message, retry));
+        }
+    }
+
+    private void sendAutomatically(String token) {
+        try {
+            JSONArray snapshot = activity.workingPreviewRows();
+            java.util.Map<String, Integer> received = activity.receivedWorkingVersions();
+            java.util.Set<String> deleted = activity.workingDeletedIds();
+            new Thread(() -> updateWorkingTasks(snapshot, token, received, deleted),
+                "decomposer-automatic-upload").start();
+        } catch (org.json.JSONException error) {
+            finish("Не удалось подготовить задачи для автоматической отправки.");
         }
     }
 
@@ -1055,9 +1218,28 @@ final class SheetsConnection {
             : "Не удалось получить доступ через Google.";
     }
 
+    private void finishWorkingAttempt(String message, boolean retry) {
+        boolean retryAutomatically = automatic && retry;
+        finish(message);
+        if (retryAutomatically) requestAutomaticSync(30000);
+    }
+
     private void finish(String message) {
+        boolean wasAutomatic = automatic;
+        automatic = false;
         busy = false;
+        pickerPending = false;
         if (activity.isFinishing() || activity.isDestroyed()) return;
+        schedulePending(1200);
+        if (wasAutomatic) {
+            boolean success = message.startsWith("Отправка подтверждена.")
+                || message.equals("Изменений задач для отправки нет.");
+            if (!success && foreground && !message.equals(lastAutomaticError)) {
+                android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_LONG).show();
+            }
+            lastAutomaticError = success ? null : message;
+            return;
+        }
         new AlertDialog.Builder(activity).setTitle("Google Таблица").setMessage(message)
             .setPositiveButton("ОК", null).show();
     }
