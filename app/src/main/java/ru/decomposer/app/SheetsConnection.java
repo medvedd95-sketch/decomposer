@@ -634,7 +634,7 @@ final class SheetsConnection {
             JSONArray cloudProjects = cloud[0];
             JSONArray cloudTasks = cloud[1];
             JSONArray journal = cloud[2];
-            String projects = comparePreviewRows(local.getJSONArray(0), cloudProjects, 1, new int[]{1});
+            String projects = comparePreviewRows(local.getJSONArray(0), cloudProjects, 1, new int[]{1, 2});
             String tasks = comparePreviewRows(local.getJSONArray(1), cloudTasks, 3,
                 new int[]{1, 2, 3, 4, 5, 6, 7, 8, 12, 15});
             message = "Проекты\n" + projects + "\n\nЗадачи\n" + tasks
@@ -655,7 +655,7 @@ final class SheetsConnection {
 
     private JSONArray[] readWorkingRows(String token) throws IOException, org.json.JSONException {
         Uri endpoint = Uri.parse(API + SHEET_ID + "/values:batchGet").buildUpon()
-            .appendQueryParameter("ranges", "'Проекты'!A:B")
+            .appendQueryParameter("ranges", "'Проекты'!A:C")
             .appendQueryParameter("ranges", "'Задачи'!A:P")
             .appendQueryParameter("ranges", "'Журнал операций'!A:H")
             .appendQueryParameter("valueRenderOption", "UNFORMATTED_VALUE").build();
@@ -665,10 +665,24 @@ final class SheetsConnection {
         }
         JSONArray ranges = response.getJSONArray("valueRanges");
         return new JSONArray[]{
-            checkedRows(ranges.getJSONObject(0), "ID проекта", 1, "Название"),
+            workingProjectRows(ranges.getJSONObject(0)),
             checkedRows(ranges.getJSONObject(1), "ID задачи", 15, "ID проекта"),
             checkedRows(ranges.getJSONObject(2), "ID операции", 7, "Результат")
         };
+    }
+
+    private static JSONArray workingProjectRows(JSONObject range) throws org.json.JSONException {
+        JSONArray projects = checkedRows(range, "ID проекта", 2, "Состояние");
+        for (int i = 0; i < projects.length(); i++) {
+            JSONArray project = projects.getJSONArray(i);
+            String state = project.optString(2, "");
+            if (state.isEmpty()) project.put(2, "Активен");
+            else if (!("Активен".equals(state) || "На паузе".equals(state)
+                || "В архиве".equals(state) || "Удалён".equals(state))) {
+                throw new IllegalArgumentException("Неизвестное состояние проекта: " + project.optString(1));
+            }
+        }
+        return projects;
     }
 
     private void confirmInitialUpload(String token) {
@@ -732,7 +746,7 @@ final class SheetsConnection {
             }
             requestJson(API + SHEET_ID + ":batchUpdate", token, new JSONObject().put("requests", requests));
             JSONArray[] saved = readWorkingRows(token);
-            boolean verified = sameById(projects, saved[0], 2) && sameById(tasks, saved[1], 16)
+            boolean verified = sameById(projects, saved[0], 3) && sameById(tasks, saved[1], 16)
                 && sameById(journal, saved[2], 8);
             message = verified ? "Первая выгрузка подтверждена. Проектов: " + projects.length()
                 + ". Задач: " + tasks.length() + ". Записей в журнале: " + journal.length() + "."
@@ -796,9 +810,9 @@ final class SheetsConnection {
             JSONArray[] cloud = readWorkingRows(token);
             java.util.Map<String, JSONArray> local = previewIndex(snapshot.getJSONArray(1));
             java.util.Map<String, JSONArray> remote = previewIndex(cloud[1]);
-            if (!sameById(snapshot.getJSONArray(0), cloud[0], 2)) {
-                throw new IllegalArgumentException("Состав или названия проектов различаются. Запись остановлена.");
-            }
+            JSONArray localProjects = snapshot.getJSONArray(0);
+            java.util.Map<String, JSONArray> projectIndex = previewIndex(localProjects);
+            previewIndex(cloud[0]);
             previewIndex(cloud[2]);
             java.util.Map<String, JSONArray> latest = new java.util.HashMap<>();
             for (int i = 0; i < cloud[2].length(); i++) {
@@ -811,6 +825,7 @@ final class SheetsConnection {
                 latest.put(operation.getString(1), operation);
             }
             JSONArray requests = new JSONArray();
+            int projectChanges = queueProjectChanges(localProjects, cloud[0], requests);
             JSONArray journal = new JSONArray();
             java.util.Map<String, JSONArray> changedRows = new java.util.LinkedHashMap<>();
             int movedCount = 0;
@@ -888,9 +903,14 @@ final class SheetsConnection {
                 JSONArray row = entry.getValue();
                 String parentId = row.optString(2, "");
                 JSONArray parent = local.get(parentId);
-                if (parent == null || "Постоянная".equals(parent.optString(5))
+                if (parentId.isEmpty()) {
+                    JSONArray project = projectIndex.get(row.optString(15));
+                    if (!id.equals(row.optString(1)) || project == null || "Удалён".equals(project.optString(2))) {
+                        throw new IllegalArgumentException("Новая корневая задача без проекта: " + row.optString(3));
+                    }
+                } else if (parent == null || "Постоянная".equals(parent.optString(5))
                     || !row.optString(1).equals(parent.optString(1))) {
-                    throw new IllegalArgumentException("Нужна новая подзадача в существующем дереве: " + row.optString(3));
+                    throw new IllegalArgumentException("Не найден родитель новой подзадачи: " + row.optString(3));
                 }
                 java.util.UUID operationId = java.util.UUID.nameUUIDFromBytes(("task-create:" + id)
                     .getBytes(StandardCharsets.UTF_8));
@@ -904,7 +924,8 @@ final class SheetsConnection {
                     .put(taskFields(storedRow).toString()).put(timestamp).put("Android").put("Применена"));
             }
             if (newTasks.length() > 0) requests.put(appendInitialRows(101, newTasks));
-            if (journal.length() == 0) {
+            if (requests.length() == 0) {
+                rememberCloudProjects(cloud[0]);
                 message = "Изменений задач для отправки нет.";
             } else {
                 JSONArray[] latestCloud = readWorkingRows(token);
@@ -913,7 +934,7 @@ final class SheetsConnection {
                     || !cloud[2].toString().equals(latestCloud[2].toString())) {
                     throw new IllegalArgumentException("Таблица изменилась до записи. Повтори предпросмотр.");
                 }
-                requests.put(appendInitialRows(102, journal));
+                if (journal.length() > 0) requests.put(appendInitialRows(102, journal));
                 requestJson(API + SHEET_ID + ":batchUpdate", token, new JSONObject().put("requests", requests));
                 JSONArray[] saved = readWorkingRows(token);
                 java.util.Map<String, JSONArray> savedTasks = previewIndex(saved[1]);
@@ -931,7 +952,10 @@ final class SheetsConnection {
                         verified++;
                     }
                 }
-                message = verified == journal.length() ? "Отправка подтверждена. Добавлено подзадач: "
+                boolean projectsVerified = sameById(localProjects, saved[0], 3);
+                if (projectsVerified) rememberCloudProjects(saved[0]);
+                message = verified == journal.length() && projectsVerified
+                    ? "Отправка подтверждена. Изменено проектов: " + projectChanges + ". Добавлено задач: "
                     + newTasks.length() + ". Перемещено или переупорядочено: " + movedCount
                     + ". Удалено: " + deletedCount + ". Восстановлено: " + restoredCount
                     + ". Других правок: " + (verified - newTasks.length() - movedCount - deletedCount - restoredCount) + "."
@@ -948,6 +972,53 @@ final class SheetsConnection {
         String report = message;
         boolean retryOnConnection = retry;
         activity.runOnUiThread(() -> finishWorkingAttempt(report, retryOnConnection));
+    }
+
+    private void rememberCloudProjects(JSONArray projects) {
+        connectionPreferences().edit().putString("project_baseline", projects.toString()).apply();
+    }
+
+    private int queueProjectChanges(JSONArray local, JSONArray cloud, JSONArray requests)
+        throws org.json.JSONException {
+        java.util.Map<String, JSONArray> cloudIndex = previewIndex(cloud);
+        java.util.Map<String, JSONArray> localIndex = previewIndex(local);
+        String remembered = connectionPreferences().getString("project_baseline", null);
+        java.util.Map<String, JSONArray> baseline = remembered == null ? cloudIndex : previewIndex(new JSONArray(remembered));
+        if (!localIndex.keySet().containsAll(cloudIndex.keySet())) {
+            throw new IllegalArgumentException("На телефоне отсутствует проект из таблицы.");
+        }
+        int changed = 0;
+        for (int i = 0; i < cloud.length(); i++) {
+            JSONArray current = cloud.getJSONArray(i);
+            String id = current.getString(0);
+            JSONArray desired = localIndex.get(id);
+            if (sameProject(current, desired)) continue;
+            JSONArray before = baseline.get(id);
+            if (before == null || !sameProject(before, current)) {
+                throw new IllegalArgumentException("Проект изменился в таблице: " + current.optString(1));
+            }
+            JSONObject start = new JSONObject().put("sheetId", 107)
+                .put("rowIndex", i + 1).put("columnIndex", 1);
+            JSONArray row = new JSONArray().put(desired.getString(1)).put(desired.getString(2));
+            requests.put(new JSONObject().put("updateCells", new JSONObject().put("start", start)
+                .put("rows", cellRows(new JSONArray().put(row))).put("fields", "userEnteredValue")));
+            changed++;
+        }
+        JSONArray additions = new JSONArray();
+        for (java.util.Map.Entry<String, JSONArray> entry : localIndex.entrySet()) {
+            if (cloudIndex.containsKey(entry.getKey())) continue;
+            if (baseline.containsKey(entry.getKey())) {
+                throw new IllegalArgumentException("Проект исчез из таблицы: " + entry.getValue().optString(1));
+            }
+            additions.put(entry.getValue());
+        }
+        if (additions.length() > 0) requests.put(appendInitialRows(107, additions));
+        return changed + additions.length();
+    }
+
+    private static boolean sameProject(JSONArray first, JSONArray second) {
+        return first.optString(1).equals(second.optString(1))
+            && first.optString(2).equals(second.optString(2));
     }
 
     private static JSONObject workingOperationMarker(java.util.UUID operationId)

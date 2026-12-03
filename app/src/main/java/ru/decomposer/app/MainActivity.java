@@ -24,11 +24,19 @@ public final class MainActivity extends Activity {
     private static final String DEFAULT_PROJECT = "f1c7d679-643c-4b13-8878-f69c4fe03719";
     private final LinkedHashMap<String, String> projects = new LinkedHashMap<>();
     private String currentProject;
+    private final Map<String, String> projectStates = new HashMap<>();
+    private final Set<String> testProjects = new HashSet<>();
+    private boolean archiveView;
+    private static final String PROJECT_ACTIVE = "Активен";
+    private static final String PROJECT_PAUSED = "На паузе";
+    private static final String PROJECT_ARCHIVED = "В архиве";
+    private static final String PROJECT_DELETED = "Удалён";
+
     private boolean projectWorkView;
     private Task active;
     private boolean workView=false;
     private long focusId=-1;
-    @Override public void onBackPressed(){if(active!=null){active=null;render();}else if(currentProject!=null){currentProject=null;render();}else if(workView){workView=false;render();}else super.onBackPressed();}
+    @Override public void onBackPressed(){if(active!=null){active=null;render();}else if(currentProject!=null){currentProject=null;render();}else if(archiveView){archiveView=false;render();}else if(workView){workView=false;render();}else super.onBackPressed();}
     private long nextId = 1;
     private static class Task {
         long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; String testSheetId=""; String exportedTaskId=""; String cloudTaskId=""; int receivedVersion;
@@ -64,17 +72,17 @@ public final class MainActivity extends Activity {
         LinearLayout page=new LinearLayout(this); page.setOrientation(LinearLayout.VERTICAL);
         LinearLayout header=new LinearLayout(this); header.setGravity(Gravity.CENTER_VERTICAL); header.setPadding(dp(20),dp(12),dp(16),dp(12));
         if(active!=null && !roots.contains(active))active=null;
-        if(active!=null || currentProject!=null){TextView back=text("‹",32,WHITE);header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(54)));back.setOnClickListener(v->onBackPressed());}
-        TextView title=text(active!=null?active.name:currentProject==null?"Декомпозитор":projects.get(currentProject),23,WHITE); title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(54),1));
+        if(active!=null || currentProject!=null || archiveView){TextView back=text("‹",32,WHITE);header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(54)));back.setOnClickListener(v->onBackPressed());}
+        TextView title=text(active!=null?active.name:currentProject==null?(archiveView?"Архив проектов":"Декомпозитор"):projects.get(currentProject),23,WHITE); title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(54),1));
         header.addView(historyArrow(false),new LinearLayout.LayoutParams(dp(48),dp(48)));header.addView(historyArrow(true),new LinearLayout.LayoutParams(dp(48),dp(48)));
         page.addView(header);
-        List<Task> visibleRoots = currentProject==null?roots:projectRoots(currentProject);
+        List<Task> visibleRoots = currentProject == null ? activeProjectRoots() : projectRoots(currentProject);
         boolean showingWork = currentProject==null?workView:projectWorkView;
-        if(active==null){LinearLayout tabs=new LinearLayout(this);tabs.setPadding(dp(14),0,dp(14),0);
+        if(active==null && (!archiveView || currentProject!=null)){LinearLayout tabs=new LinearLayout(this);tabs.setPadding(dp(14),0,dp(14),0);
         TextView tree=text("Дерево задач",16,showingWork?GRAY:BLUE), work=text("В работе ("+workCount(visibleRoots)+")",16,showingWork?BLUE:GRAY);
         for(TextView tab:new TextView[]{tree,work}){tab.setGravity(Gravity.CENTER);tabs.addView(tab,new LinearLayout.LayoutParams(0,dp(48),1));}
         tree.setOnClickListener(v->showWork(false));work.setOnClickListener(v->showWork(true));page.addView(tabs);}
-        if (active == null && currentProject == null && !showingWork) {
+        if (active == null && currentProject == null && !showingWork && !archiveView) {
             TextView sheetLink = text("Google Таблица", 14, BLUE);
             sheetLink.setPadding(dp(20), 0, dp(20), 0);
             sheetLink.setGravity(Gravity.CENTER_VERTICAL | Gravity.END);
@@ -84,7 +92,7 @@ public final class MainActivity extends Activity {
         ScrollView scroll=new ScrollView(this); scroll.setFillViewport(true);
         rows=new LinearLayout(this);rows.setPadding(dp(14),dp(8),dp(14),dp(84));rows.setOrientation(LinearLayout.VERTICAL);scroll.addView(rows,new FrameLayout.LayoutParams(-1,-2));
         page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));frame.addView(page);
-        TextView fab=text("+",36,WHITE);fab.setGravity(Gravity.CENTER);fab.setBackground(bg(BLUE,50));FrameLayout.LayoutParams fp=new FrameLayout.LayoutParams(dp(60),dp(60),Gravity.BOTTOM|Gravity.RIGHT);fp.setMargins(0,0,dp(24),dp(24));frame.addView(fab,fp);fab.setOnClickListener(v->{if(active==null&&currentProject==null)editProject(null);else edit(active,null);});fab.setContentDescription(active==null&&currentProject==null?"Добавить проект":"Добавить задачу");if((active==null && showingWork)||(active!=null&&active.permanent))fab.setVisibility(View.GONE);
+        TextView fab=text("+",36,WHITE);fab.setGravity(Gravity.CENTER);fab.setBackground(bg(BLUE,50));FrameLayout.LayoutParams fp=new FrameLayout.LayoutParams(dp(60),dp(60),Gravity.BOTTOM|Gravity.RIGHT);fp.setMargins(0,0,dp(24),dp(24));frame.addView(fab,fp);fab.setOnClickListener(v->{if(active==null&&currentProject==null)editProject(null);else edit(active,null);});fab.setContentDescription(active==null&&currentProject==null?"Добавить проект":"Добавить задачу");if((active==null && showingWork)||(active!=null&&active.permanent)||(archiveView&&currentProject==null))fab.setVisibility(View.GONE);
         if(android.os.Build.VERSION.SDK_INT>=35) frame.setOnApplyWindowInsetsListener((v,insets)->{
             if(android.os.Build.VERSION.SDK_INT>=30){
                 android.graphics.Insets safe=insets.getInsets(android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
@@ -106,14 +114,17 @@ public final class MainActivity extends Activity {
             if (visibleRoots.isEmpty()) rows.addView(text("Нажмите +, чтобы создать первую задачу", 16, GRAY));
         } else {
             for (Map.Entry<String, String> project : projects.entrySet()) {
+                String state = projectState(project.getKey());
+                if (PROJECT_DELETED.equals(state) || archiveView != PROJECT_ARCHIVED.equals(state)) continue;
                 List<Task> projectTasks = projectRoots(project.getKey());
-                if (showingWork && workCount(projectTasks) == 0) continue;
+                if (showingWork && (!PROJECT_ACTIVE.equals(state) || workCount(projectTasks) == 0)) continue;
                 if (showingWork) addProjectHeading(project.getKey(), project.getValue());
                 else addProjectCard(project.getKey(), project.getValue(), projectTasks);
                 for (Task root : projectTasks) {
                     if (showingWork) addWork(root, "", root);
                 }
             }
+            if (!showingWork) addArchiveLink();
             if (projects.isEmpty()) rows.addView(text("Нажмите +, чтобы создать проект", 16, GRAY));
         }
     }
@@ -124,13 +135,13 @@ public final class MainActivity extends Activity {
     }
 
     void chooseExportProject(java.util.function.Consumer<String> selected) {
-        String[] ids = projects.keySet().toArray(new String[0]);
+        String[] ids = projects.keySet().stream().filter(id -> !PROJECT_DELETED.equals(projectState(id))).toArray(String[]::new);
         if (ids.length == 0) {
             new AlertDialog.Builder(this).setMessage("Сначала создай проект.")
                 .setPositiveButton("ОК", null).show();
             return;
         }
-        String[] names = projects.values().toArray(new String[0]);
+        String[] names = java.util.Arrays.stream(ids).map(projects::get).toArray(String[]::new);
         new AlertDialog.Builder(this).setTitle("Что выгрузить в тестовую таблицу?")
             .setItems(names, (dialog, index) -> selected.accept(ids[index]))
             .setNegativeButton("Отмена", null).show();
@@ -159,7 +170,7 @@ public final class MainActivity extends Activity {
 
     private boolean isWorkingProject(String id, String name) {
         return name != null && !"f6158423-63a9-4c54-8805-52f080b19cbb".equals(id)
-            && !name.startsWith("Тестовый импорт: ");
+            && !testProjects.contains(id) && !name.startsWith("Тестовый импорт: ");
     }
 
     String applyWorkingChanges(Map<String, List<JSONArray>> operations, Map<String, JSONArray> cloud,
@@ -281,7 +292,7 @@ public final class MainActivity extends Activity {
             String id = project.getKey();
             if (!isWorkingProject(id, project.getValue())) continue;
             JSONArray snapshot = exportProjectRows(id);
-            projectRows.put(snapshot.getJSONArray(0));
+            projectRows.put(snapshot.getJSONArray(0).put(projectState(id)));
             JSONArray tasks = snapshot.getJSONArray(1);
             for (int i = 0; i < tasks.length(); i++) taskRows.put(tasks.getJSONArray(i));
         }
@@ -432,6 +443,7 @@ public final class MainActivity extends Activity {
         remember();
         roots.removeIf(task -> localProjectId.equals(task.projectId));
         projects.put(localProjectId, "Тестовый импорт: " + name);
+        testProjects.add(localProjectId);
         roots.addAll(newRoots);
         nextId = candidateId;
         save();
@@ -519,7 +531,7 @@ public final class MainActivity extends Activity {
 
     private void openProject(String id) {
         currentProject = id;
-        projectWorkView = workView;
+        projectWorkView = !archiveView && workView;
         render();
     }
 
@@ -540,7 +552,7 @@ public final class MainActivity extends Activity {
         cardParams.topMargin = dp(6);
         card.addView(progressRing(total == 0 ? 0 : (int) Math.round(100.0 * done / total)),
             new LinearLayout.LayoutParams(dp(47), dp(47)));
-        TextView label = text(name, 16, WHITE);
+        TextView label = text(PROJECT_PAUSED.equals(projectState(id)) ? name + " · На паузе" : name, 16, WHITE);
         label.setSingleLine(true);
         label.setEllipsize(android.text.TextUtils.TruncateAt.END);
         LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0, -1, 1);
@@ -554,7 +566,7 @@ public final class MainActivity extends Activity {
         arrow.setGravity(Gravity.CENTER);
         card.addView(arrow, new LinearLayout.LayoutParams(dp(32), -1));
         card.setOnClickListener(v -> openProject(id));
-        card.setOnLongClickListener(v -> { editProject(id); return true; });
+        card.setOnLongClickListener(v -> { projectMenu(id); return true; });
         rows.addView(card, cardParams);
     }
 
@@ -564,7 +576,164 @@ public final class MainActivity extends Activity {
         heading.setPadding(dp(8), 0, dp(8), 0);
         rows.addView(heading, new LinearLayout.LayoutParams(-1, dp(48)));
         heading.setOnClickListener(v -> openProject(id));
-        heading.setOnLongClickListener(v -> { editProject(id); return true; });
+        heading.setOnLongClickListener(v -> { projectMenu(id); return true; });
+    }
+
+    private String projectState(String id) {
+        return projectStates.getOrDefault(id, PROJECT_ACTIVE);
+    }
+
+    private List<Task> activeProjectRoots() {
+        List<Task> activeRoots = new ArrayList<>();
+        for (Task root : roots) {
+            if (PROJECT_ACTIVE.equals(projectState(root.projectId))) activeRoots.add(root);
+        }
+        return activeRoots;
+    }
+
+    private void addArchiveLink() {
+        long count = projectStates.values().stream().filter(PROJECT_ARCHIVED::equals).count();
+        if (archiveView) {
+            if (count == 0) rows.addView(text("Архив пуст", 16, GRAY));
+            return;
+        }
+        if (count == 0) return;
+        TextView link = text("Архив проектов (" + count + ")", 16, BLUE);
+        link.setPadding(dp(8), 0, dp(8), 0);
+        rows.addView(link, new LinearLayout.LayoutParams(-1, dp(48)));
+        link.setOnClickListener(v -> {
+            archiveView = true;
+            workView = false;
+            render();
+        });
+    }
+
+    private void projectMenu(String id) {
+        String state = projectState(id);
+        boolean archived = PROJECT_ARCHIVED.equals(state);
+        boolean paused = PROJECT_PAUSED.equals(state);
+        List<String> options = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        projectOption(options, actions, "Переименовать", () -> editProject(id));
+        projectOption(options, actions, "Копировать проект", () -> copyProject(id));
+        projectOption(options, actions, "Объединить с другим проектом", () -> chooseMergeDestination(id));
+        if (!archived) {
+            projectOption(options, actions, paused ? "Возобновить" : "Поставить на паузу",
+                () -> changeProjectState(id, paused ? PROJECT_ACTIVE : PROJECT_PAUSED));
+        }
+        projectOption(options, actions, archived ? "Вернуть из архива" : "В архив",
+            () -> changeProjectState(id, archived ? PROJECT_ACTIVE : PROJECT_ARCHIVED));
+        projectOption(options, actions, "Удалить проект", () -> confirmRemoveProject(id));
+        new AlertDialog.Builder(this).setTitle(projects.get(id))
+            .setItems(options.toArray(new String[0]), (dialog, index) -> actions.get(index).run())
+            .setNegativeButton("Отмена", null).show();
+    }
+
+    private void projectOption(List<String> labels, List<Runnable> actions, String label, Runnable action) {
+        labels.add(label);
+        actions.add(action);
+    }
+
+    private void changeProjectState(String id, String state) {
+        remember();
+        projectStates.put(id, state);
+        save();
+        render();
+    }
+
+    private void copyProject(String source) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(projects.get(source) + " (копия)");
+        new AlertDialog.Builder(this).setTitle("Копировать проект").setView(input)
+            .setNegativeButton("Отмена", null).setPositiveButton("Копировать", (dialog, button) -> {
+                String name = input.getText().toString().trim();
+                if (name.isEmpty()) return;
+                remember();
+                String id = UUID.randomUUID().toString();
+                projects.put(id, name);
+                if (!isWorkingProject(source, projects.get(source))) testProjects.add(id);
+                for (Task root : projectRoots(source)) {
+                    Task copy = copyTask(root, true);
+                    copy.projectId = id;
+                    roots.add(copy);
+                }
+                archiveView = false;
+                currentProject = id;
+                projectWorkView = false;
+                save();
+                render();
+            }).show();
+    }
+
+    private void chooseMergeDestination(String source) {
+        boolean working = isWorkingProject(source, projects.get(source));
+        List<String> ids = new ArrayList<>();
+        List<String> names = new ArrayList<>();
+        for (Map.Entry<String, String> project : projects.entrySet()) {
+            String id = project.getKey();
+            if (id.equals(source) || PROJECT_DELETED.equals(projectState(id))
+                || PROJECT_ARCHIVED.equals(projectState(id)) || isWorkingProject(id, project.getValue()) != working) continue;
+            ids.add(id);
+            names.add(project.getValue());
+        }
+        if (ids.isEmpty()) {
+            new AlertDialog.Builder(this).setMessage("Нет доступного проекта для объединения.")
+                .setPositiveButton("ОК", null).show();
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("В какой проект перенести деревья?")
+            .setItems(names.toArray(new String[0]), (dialog, index) -> confirmMerge(source, ids.get(index)))
+            .setNegativeButton("Отмена", null).show();
+    }
+
+    private void confirmMerge(String source, String destination) {
+        new AlertDialog.Builder(this).setTitle("Объединить проекты?")
+            .setMessage("Деревья «" + projects.get(source) + "» будут перенесены в «"
+                + projects.get(destination) + "». Исходная карточка исчезнет.")
+            .setNegativeButton("Отмена", null).setPositiveButton("Объединить", (dialog, button) -> {
+                remember();
+                List<Task> moving = projectRoots(source);
+                roots.removeAll(moving);
+                for (Task root : moving) {
+                    preserveBranchIds(root, source);
+                    root.projectId = destination;
+                    roots.add(root);
+                }
+                projectStates.put(source, PROJECT_DELETED);
+                archiveView = false;
+                currentProject = destination;
+                projectWorkView = false;
+                save();
+                render();
+            }).show();
+    }
+
+    private void confirmRemoveProject(String id) {
+        new AlertDialog.Builder(this).setTitle("Удалить проект?")
+            .setMessage("Проект «" + projects.get(id)
+                + "» и его задачи будут удалены. Удаление можно отменить стрелкой.")
+            .setNegativeButton("Отмена", null).setPositiveButton("Удалить", (dialog, button) -> {
+                try {
+                    if (!getPreferences(Context.MODE_PRIVATE).edit()
+                        .putString("project_delete_backup", snapshot()).commit()) {
+                        throw new IllegalStateException("backup");
+                    }
+                } catch (Exception error) {
+                    Toast.makeText(this, "Не удалось создать резервную копию проекта.", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                remember();
+                List<Task> removed = projectRoots(id);
+                if (isWorkingProject(id, projects.get(id))) {
+                    for (Task root : removed) recordDeletedBranch(root, id);
+                }
+                roots.removeAll(removed);
+                projectStates.put(id, PROJECT_DELETED);
+                if (id.equals(currentProject)) currentProject = null;
+                save();
+                render();
+            }).show();
     }
 
     private void editProject(String id) {
@@ -579,6 +748,7 @@ public final class MainActivity extends Activity {
                 if (name.isEmpty() || name.equals(projects.get(id))) return;
                 remember();
                 String key = id == null ? UUID.randomUUID().toString() : id;
+                if (id != null && !isWorkingProject(id, projects.get(id))) testProjects.add(id);
                 projects.put(key, name);
                 if (id == null) {
                     currentProject = key;
@@ -696,6 +866,10 @@ public final class MainActivity extends Activity {
         ArrayList<String> labels = new ArrayList<>();
         ArrayList<String> destinations = new ArrayList<>();
         for (Map.Entry<String, String> project : projects.entrySet()) {
+            if (PROJECT_DELETED.equals(projectState(project.getKey()))
+                || PROJECT_ARCHIVED.equals(projectState(project.getKey()))
+                || isWorkingProject(sourceProject, projects.get(sourceProject))
+                    != isWorkingProject(project.getKey(), project.getValue())) continue;
             if (task != sourceRoot || !project.getKey().equals(sourceProject)) {
                 parents.add(null);
                 labels.add("В корень проекта «" + project.getValue() + "»");
@@ -745,7 +919,8 @@ public final class MainActivity extends Activity {
         for (Task task : roots) tasks.put(toJson(task));
         JSONArray projectList = new JSONArray();
         for (Map.Entry<String, String> project : projects.entrySet()) {
-            projectList.put(new JSONObject().put("id", project.getKey()).put("name", project.getValue()));
+            projectList.put(new JSONObject().put("id", project.getKey()).put("name", project.getValue())
+                .put("state", projectState(project.getKey())).put("test", testProjects.contains(project.getKey())));
         }
         return new JSONObject().put("projects", projectList).put("tasks", tasks)
             .put("locallyDeleted", new JSONObject(locallyDeleted)).toString();
@@ -753,6 +928,8 @@ public final class MainActivity extends Activity {
 
     private void readSnapshot(String data) throws Exception {
         LinkedHashMap<String, String> restoredProjects = new LinkedHashMap<>();
+        Map<String, String> restoredStates = new HashMap<>();
+        Set<String> restoredTests = new HashSet<>();
         JSONArray tasks;
         JSONObject deleted = null;
         if (data.trim().startsWith("[")) {
@@ -763,7 +940,11 @@ public final class MainActivity extends Activity {
             JSONArray entries = state.getJSONArray("projects");
             for (int i = 0; i < entries.length(); i++) {
                 JSONObject project = entries.getJSONObject(i);
-                restoredProjects.put(project.getString("id"), project.getString("name"));
+                String id = project.getString("id");
+                String name = project.getString("name");
+                restoredProjects.put(id, name);
+                restoredStates.put(id, project.optString("state", PROJECT_ACTIVE));
+                if (project.optBoolean("test") || name.startsWith("Тестовый импорт: ")) restoredTests.add(id);
             }
             tasks = state.getJSONArray("tasks");
             deleted = state.optJSONObject("locallyDeleted");
@@ -790,6 +971,10 @@ public final class MainActivity extends Activity {
                 projects.put(project.getKey(), project.getValue());
             }
         }
+        projectStates.clear();
+        projectStates.putAll(restoredStates);
+        testProjects.clear();
+        testProjects.addAll(restoredTests);
         roots.clear();
         roots.addAll(restoredTasks);
         locallyDeleted.clear();
@@ -816,12 +1001,26 @@ public final class MainActivity extends Activity {
     private void remember(){try{push(undo,snapshot());redo.clear();}catch(Exception e){android.util.Log.e("Decomposer","History failed",e);}}
     private void restoreHistory(boolean forward){ArrayDeque<String> source=forward?redo:undo,target=forward?undo:redo;if(source.isEmpty())return;
         try{String current=snapshot();readSnapshot(source.peekLast());
-            long id=active==null?-1:active.id;source.removeLast();push(target,current);if(!projects.containsKey(currentProject))currentProject=null;active=null;for(Task t:roots)if(t.id==id)active=t;focusId=-1;save();render();
+            long id=active==null?-1:active.id;source.removeLast();push(target,current);if(!projects.containsKey(currentProject)||PROJECT_DELETED.equals(projectState(currentProject)))currentProject=null;active=null;for(Task t:roots)if(t.id==id)active=t;focusId=-1;save();render();
         }catch(Exception e){android.util.Log.e("Decomposer","Restore failed",e);}
     }
-    private Task copyTask(Task t){Task n=new Task(nextId++,t.name);n.cloudTaskId=UUID.randomUUID().toString();n.projectId=t.projectId;n.comment=t.comment;n.permanent=t.permanent;n.expanded=t.expanded;for(Task c:t.children)n.children.add(copyTask(c));return n;}
+    private Task copyTask(Task source, boolean retainStatus) {
+        Task copy = new Task(nextId++, source.name);
+        copy.cloudTaskId = UUID.randomUUID().toString();
+        copy.projectId = source.projectId;
+        copy.comment = source.comment;
+        copy.permanent = source.permanent;
+        copy.expanded = source.expanded;
+        if (retainStatus) {
+            copy.done = source.done;
+            copy.working = source.working;
+            copy.paused = source.paused;
+        }
+        for (Task child : source.children) copy.children.add(copyTask(child, retainStatus));
+        return copy;
+    }
     private List<Task> siblings(Task t,List<Task> list){if(list.contains(t))return list;for(Task c:list){List<Task> found=siblings(t,c.children);if(found!=null)return found;}return null;}
-    private void duplicate(Task t){List<Task> list=siblings(t,roots);if(list==null)return;remember();list.add(list.indexOf(t)+1,copyTask(t));save();render();}
+    private void duplicate(Task t){List<Task> list=siblings(t,roots);if(list==null)return;remember();list.add(list.indexOf(t)+1,copyTask(t, false));save();render();}
     private void readHistory(String key,ArrayDeque<String> stack)throws Exception{JSONArray a=new JSONArray(getPreferences(Context.MODE_PRIVATE).getString(key,"[]"));for(int i=0;i<a.length();i++)push(stack,a.getString(i));}
     private void save(){try{for(Task t:roots)clearFinished(t);getPreferences(Context.MODE_PRIVATE).edit().putString("projects_state",snapshot()).putString("undo",new JSONArray(undo).toString()).putString("redo",new JSONArray(redo).toString()).apply();sheetsConnection.onLocalSave();}catch(Exception e){android.util.Log.e("Decomposer","Save failed",e);}}
     private void load(){try{String data=getPreferences(Context.MODE_PRIVATE).getString("projects_state",null);if(data==null)data=getPreferences(Context.MODE_PRIVATE).getString("tasks",null);if(data==null)return;readSnapshot(data);readHistory("undo",undo);readHistory("redo",redo);}catch(Exception e){android.util.Log.e("Decomposer","Load failed",e);}}
