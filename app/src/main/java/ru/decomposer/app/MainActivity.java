@@ -33,7 +33,11 @@ public final class MainActivity extends Activity {
         long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
         Task(long id, String name) { this.id=id; this.name=name; }
     }
-    @Override public void onCreate(Bundle b) { super.onCreate(b); getWindow().setStatusBarColor(BACK); getWindow().setNavigationBarColor(BACK); load(); render(); }
+    @Override public void onCreate(Bundle b) { super.onCreate(b); sheetsConnection.restore(b); getWindow().setStatusBarColor(BACK); getWindow().setNavigationBarColor(BACK); load(); render(); }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        sheetsConnection.save(state);
+    }
     private int dp(float n) { return (int)(n*getResources().getDisplayMetrics().density+0.5f); }
     private GradientDrawable bg(int color, int radius) { GradientDrawable d=new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(radius)); return d; }
     private TextView text(String s, int size, int color) { TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);t.setGravity(Gravity.CENTER_VERTICAL); return t; }

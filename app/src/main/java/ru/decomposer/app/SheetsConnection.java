@@ -6,6 +6,7 @@ import android.app.PendingIntent;
 import android.content.Intent;
 import android.content.IntentSender;
 import android.net.Uri;
+import android.os.Bundle;
 
 import com.google.android.gms.auth.api.identity.AuthorizationRequest;
 import com.google.android.gms.auth.api.identity.AuthorizationResult;
@@ -19,33 +20,66 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.time.Instant;
 
 final class SheetsConnection {
     private static final int REQUEST_AUTHORIZATION = 1050;
     private static final String SHEET_ID = "1PQ29vEgVFYjgztOamJPcr7J1rptIMt20bZ1C1AtyT6Q";
+    private static final String TEST_SHEET_ID = "1Krs1kzNn8nkDVKYxKqZRYYY9ptbd81NFj7JptaVNoxc";
+    private static final String TEST_PROJECT = "f6158423-63a9-4c54-8805-52f080b19cbb";
+    private static final String TEST_TASK = "c406c2eb-fcf5-4964-abe1-0b61a0ed8d92";
+    private static final String API = "https://sheets.googleapis.com/v4/spreadsheets/";
+    private static final String PROJECT_ROW = "'Проекты'!A2:B2";
+    private static final String TASK_ROW = "'Задачи'!A2:P2";
     private static final String DRIVE_FILE = "https://www.googleapis.com/auth/drive.file";
     private static final String SHEET_MIME = "application/vnd.google-apps.spreadsheet";
     private final Activity activity;
     private boolean busy;
+    private enum Action { CHECK, CREATE_TEST, READ_TEST }
+    private Action action = Action.CHECK;
+    private String testToken;
 
     SheetsConnection(Activity activity) {
         this.activity = activity;
     }
 
+    void save(Bundle state) {
+        state.putString("sheets_action", action.name());
+    }
+
+    void restore(Bundle state) {
+        if (state != null) action = Action.valueOf(state.getString("sheets_action", Action.CHECK.name()));
+    }
+
     void connect() {
         if (busy) return;
+        String[] options = {"Проверить рабочую таблицу", "Создать тестовую задачу", "Прочитать тестовую задачу"};
+        new AlertDialog.Builder(activity).setTitle("Google Таблица")
+            .setItems(options, (dialog, index) -> authorize(Action.values()[index]))
+            .setNegativeButton("Отмена", null).show();
+    }
+
+    private void authorize(Action requestedAction) {
+        if (busy) return;
         busy = true;
+        action = requestedAction;
+        if (action == Action.READ_TEST && testToken != null) {
+            runCheck(action, testToken);
+            return;
+        }
         AuthorizationRequest request = AuthorizationRequest.builder()
             .setRequestedScopes(Collections.singletonList(new Scope(DRIVE_FILE)))
             .setOptOutIncludingGrantedScopes(true)
             .setPrompt(AuthorizationRequest.Prompt.CONSENT | AuthorizationRequest.Prompt.SELECT_ACCOUNT)
             .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_OAUTH_TRIGGER, "true")
             .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_MIMETYPES, SHEET_MIME)
-            .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_FILE_IDS, SHEET_ID)
+            .addResourceParameter(AuthorizationRequest.ResourceParameter.PICKER_FILE_IDS,
+                action == Action.CHECK ? SHEET_ID : TEST_SHEET_ID)
             .build();
         Identity.getAuthorizationClient(activity).authorize(request)
             .addOnSuccessListener(this::handleAuthorization)
@@ -72,8 +106,14 @@ final class SheetsConnection {
             finish("Google не предоставил доступ к таблице.");
             return;
         }
+        if (action != Action.CHECK) testToken = token;
+        runCheck(action, token);
+    }
+
+    private void runCheck(Action requestedAction, String token) {
         new Thread(() -> {
-            String message = checkHeaders(token);
+            String message = requestedAction == Action.CHECK
+                ? checkHeaders(token) : testExchange(requestedAction, token);
             activity.runOnUiThread(() -> finish(message));
         }, "decomposer-sheets-check").start();
     }
@@ -142,6 +182,98 @@ final class SheetsConnection {
         JSONArray rows = range.optJSONArray("values");
         JSONArray first = rows == null ? null : rows.optJSONArray(0);
         return first == null ? new JSONArray() : first;
+    }
+
+    private String testExchange(Action requestedAction, String token) {
+        try {
+            JSONArray rows = testRows(token);
+            JSONArray project = headers(rows.getJSONObject(0));
+            JSONArray task = headers(rows.getJSONObject(1));
+            if (requestedAction == Action.CREATE_TEST && project.length() == 0 && task.length() == 0) {
+                String now = Instant.now().toString();
+                JSONArray testTask = new JSONArray()
+                    .put(TEST_TASK).put(TEST_TASK).put("").put("Проверка с телефона")
+                    .put("").put("Обычная").put("Не начата").put(1).put(0)
+                    .put(now).put(now).put(1).put(false).put("").put("Android: тест").put(TEST_PROJECT);
+                JSONArray data = new JSONArray()
+                    .put(valueRange(PROJECT_ROW, new JSONArray().put(TEST_PROJECT).put("Тестовый проект")))
+                    .put(valueRange(TASK_ROW, testTask));
+                requestJson(API + TEST_SHEET_ID + "/values:batchUpdate", token,
+                    new JSONObject().put("valueInputOption", "RAW").put("data", data));
+                rows = testRows(token);
+                project = headers(rows.getJSONObject(0));
+                task = headers(rows.getJSONObject(1));
+            }
+            if (project.length() == 0 && task.length() == 0) {
+                return "Тестовой задачи пока нет. Сначала создай её из приложения.";
+            }
+            if (!TEST_PROJECT.equals(project.optString(0))
+                || !TEST_TASK.equals(task.optString(0))
+                || !TEST_TASK.equals(task.optString(1))
+                || !TEST_PROJECT.equals(task.optString(15))) {
+                return "В тестовых строках обнаружены неожиданные данные. Запись остановлена.";
+            }
+            String prefix = requestedAction == Action.CREATE_TEST
+                ? "Тестовая задача найдена в таблице." : "Тестовая задача прочитана из таблицы.";
+            return prefix + "\n\nНазвание: " + task.optString(3) + "\nСтатус: " + task.optString(6);
+        } catch (HttpError error) {
+            if (error.status == 401) {
+                activity.runOnUiThread(() -> testToken = null);
+                return "Доступ к тестовой таблице истёк. Повтори проверку.";
+            }
+            return "Тестовая таблица вернула HTTP " + error.status
+                + ". Проверь аккаунт и выбор файла «Декомпозитор · тест обмена».";
+        } catch (IOException error) {
+            return "Не удалось связаться с Google Таблицами. Повтори проверку при доступном интернете.";
+        } catch (org.json.JSONException error) {
+            return "Тестовая таблица вернула неожиданный ответ.";
+        }
+    }
+
+    private JSONArray testRows(String token) throws IOException, org.json.JSONException {
+        Uri endpoint = Uri.parse(API + TEST_SHEET_ID + "/values:batchGet").buildUpon()
+            .appendQueryParameter("ranges", PROJECT_ROW)
+            .appendQueryParameter("ranges", TASK_ROW).build();
+        return requestJson(endpoint.toString(), token, null).getJSONArray("valueRanges");
+    }
+
+    private static JSONObject valueRange(String range, JSONArray row) throws org.json.JSONException {
+        return new JSONObject().put("range", range).put("values", new JSONArray().put(row));
+    }
+
+    private static JSONObject requestJson(String endpoint, String token, JSONObject payload)
+        throws IOException, org.json.JSONException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(endpoint).openConnection();
+        try {
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(12000);
+            connection.setReadTimeout(12000);
+            connection.setRequestProperty("Authorization", "Bearer " + token);
+            if (payload != null) {
+                connection.setRequestMethod("POST");
+                connection.setDoOutput(true);
+                connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                try (OutputStream output = connection.getOutputStream()) {
+                    output.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            int status = connection.getResponseCode();
+            if (status != 200) throw new HttpError(status);
+            try (InputStream input = connection.getInputStream();
+                 ByteArrayOutputStream body = new ByteArrayOutputStream()) {
+                byte[] buffer = new byte[2048];
+                int count;
+                while ((count = input.read(buffer)) != -1) body.write(buffer, 0, count);
+                return new JSONObject(new String(body.toByteArray(), StandardCharsets.UTF_8));
+            }
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private static final class HttpError extends IOException {
+        final int status;
+        HttpError(int status) { this.status = status; }
     }
 
     private String authorizationError(Exception error) {
