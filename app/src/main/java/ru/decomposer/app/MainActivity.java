@@ -40,7 +40,7 @@ public final class MainActivity extends Activity {
     private long nextId = 1;
     private static class Task {
         long id; String name; String projectId=DEFAULT_PROJECT; String comment=""; String testSheetId=""; String exportedTaskId=""; String cloudTaskId=""; int receivedVersion;
-        boolean done, working, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
+        boolean done, working, waiting, permanent, paused, expanded = true; final ArrayList<Task> children = new ArrayList<>();
         Task(long id, String name) { this.id=id; this.name=name; }
     }
     @Override public void onCreate(Bundle b) { super.onCreate(b); sheetsConnection.restore(b); getWindow().setStatusBarColor(BACK); getWindow().setNavigationBarColor(BACK); load(); render(); }
@@ -62,9 +62,9 @@ public final class MainActivity extends Activity {
     private TextView text(String s, int size, int color) { TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(color);t.setGravity(Gravity.CENTER_VERTICAL); return t; }
     private TextView taskName(Task t,int size,String commentMark,String suffix){
         boolean working=t.working&&!finished(t);
-        String label=(working?"▶ ":"")+t.name+(t.comment.isEmpty()?"":commentMark)+suffix;
+        String label=(t.waiting&&!finished(t)?"⏳ ":working?"▶ ":"")+t.name+(t.comment.isEmpty()?"":commentMark)+suffix;
         TextView v=text(label,size,WHITE);
-        if(working){android.text.SpannableString span=new android.text.SpannableString(label);span.setSpan(new android.text.style.ForegroundColorSpan(0xff22c55e),0,1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);v.setText(span);}
+        if(working&&!t.waiting){android.text.SpannableString span=new android.text.SpannableString(label);span.setSpan(new android.text.style.ForegroundColorSpan(0xff22c55e),0,1,android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);v.setText(span);}
         v.setSingleLine(true);v.setEllipsize(android.text.TextUtils.TruncateAt.END);return v;
     }
     private void render() {
@@ -74,7 +74,17 @@ public final class MainActivity extends Activity {
         if(active!=null && !roots.contains(active))active=null;
         if(active!=null || currentProject!=null || archiveView){TextView back=text("‹",32,WHITE);header.addView(back,new LinearLayout.LayoutParams(dp(40),dp(54)));back.setOnClickListener(v->onBackPressed());}
         TextView title=text(active!=null?active.name:currentProject==null?(archiveView?"Архив проектов":"Декомпозитор"):projects.get(currentProject),23,WHITE); title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(54),1));
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         header.addView(historyArrow(false),new LinearLayout.LayoutParams(dp(48),dp(48)));header.addView(historyArrow(true),new LinearLayout.LayoutParams(dp(48),dp(48)));
+        ImageButton sync = new ImageButton(this);
+        sync.setBackgroundResource(android.R.drawable.list_selector_background);
+        sync.setImageResource(R.drawable.ic_sync);
+        sync.setScaleType(ImageView.ScaleType.CENTER);
+        sync.setContentDescription("Синхронизировать с Google Таблицей");
+        sync.setTooltipText("Синхронизация");
+        sync.setOnClickListener(v -> sheetsConnection.syncNow());
+        header.addView(sync, new LinearLayout.LayoutParams(dp(48), dp(48)));
         page.addView(header);
         List<Task> visibleRoots = currentProject == null ? activeProjectRoots() : projectRoots(currentProject);
         boolean showingWork = currentProject==null?workView:projectWorkView;
@@ -321,7 +331,7 @@ public final class MainActivity extends Activity {
                                   String treeId, String parentId, int order) {
         String id = exportTaskId(projectId, task);
         String status = finished(task) ? "Завершена" : task.paused ? "На паузе"
-            : task.working ? "В работе" : "Не начата";
+            : task.waiting ? "Ожидание" : task.working ? "В работе" : "Не начата";
         rows.put(new JSONArray().put(id).put(treeId).put(parentId).put(task.name)
             .put(task.comment).put(task.permanent ? "Постоянная" : "Обычная").put(status)
             .put(order).put(percent(task)).put("").put("").put("").put(false).put("")
@@ -390,6 +400,7 @@ public final class MainActivity extends Activity {
             switch (status) {
                 case "Завершена": task.done = true; break;
                 case "В работе": task.working = true; break;
+                case "Ожидание": task.waiting = true; break;
                 case "На паузе":
                     if (!task.permanent) throw new IllegalArgumentException("Некорректный статус.");
                     task.paused = true;
@@ -473,6 +484,7 @@ public final class MainActivity extends Activity {
                 existing.testSheetId = taskId;
                 existing.done = "Завершена".equals(status);
                 existing.working = "В работе".equals(status);
+                existing.waiting = "Ожидание".equals(status);
                 roots.add(existing);
             } else {
                 existing.name = name;
@@ -494,10 +506,10 @@ public final class MainActivity extends Activity {
         }
         return null;
     }
-    private int permanentColor(Task t){return t.done?BLUE:t.working?0xff22c55e:t.paused?0xfffbbf24:GRAY;}
+    private int permanentColor(Task t){return t.done?BLUE:t.working?0xff22c55e:(t.paused||t.waiting)?0xfffbbf24:GRAY;}
     private TextView taskRing(Task t){if(!t.permanent)return progressRing(percent(t));int color=permanentColor(t);TextView v=text("∞",30,color);v.setGravity(Gravity.CENTER);GradientDrawable d=bg(CARD,50);d.setStroke(dp(3),color);v.setBackground(d);return v;}
-    private void permanentStatus(Task t,int status){remember();t.done=status==3;t.working=status==1;t.paused=status==2;save();render();}
-    private void statusMenu(Task t){String[] labels={"Не начата","В работе","На паузе","Завершена"};int selected=t.done?3:t.working?1:t.paused?2:0;new AlertDialog.Builder(this).setTitle("Статус постоянной задачи").setSingleChoiceItems(labels,selected,(d,i)->{d.dismiss();if(i!=selected)permanentStatus(t,i);}).setNegativeButton("Отмена",null).show();}
+    private void permanentStatus(Task t,int status){remember();t.done=status==3;t.working=status==1;t.paused=status==2;t.waiting=status==4;save();render();}
+    private void statusMenu(Task t){String[] labels={"Не начата","В работе","На паузе","Завершена","Ожидание"};int selected=t.done?3:t.working?1:t.paused?2:t.waiting?4:0;new AlertDialog.Builder(this).setTitle("Статус постоянной задачи").setSingleChoiceItems(labels,selected,(d,i)->{d.dismiss();if(i!=selected)permanentStatus(t,i);}).setNegativeButton("Отмена",null).show();}
     private void togglePermanent(Task t){if(!t.children.isEmpty())return;remember();t.permanent=!t.permanent;t.paused=false;save();render();}
     private TextView progressRing(int progress) {
         TextView ring=text(progress+"%",progress==100?12:14,WHITE);
@@ -787,16 +799,19 @@ public final class MainActivity extends Activity {
         if(t.expanded)for(int i=0;i<t.children.size();i++){ArrayList<Boolean> next=new ArrayList<>(continuations);next.add(i<t.children.size()-1);addRow(t.children.get(i),depth+1,next);}
     }
     private int leaves(Task t){if(t.children.isEmpty())return 1;int n=0;for(Task c:t.children)n+=leaves(c);return n;}
-    private int completed(Task t){if(t.children.isEmpty())return (t.done||(t.permanent&&t.working))?1:0;int n=0;for(Task c:t.children)n+=completed(c);return n;}
+    private int completed(Task t){if(t.children.isEmpty())return (t.done||(t.permanent&&(t.working||t.waiting)))?1:0;int n=0;for(Task c:t.children)n+=completed(c);return n;}
     private double exactPercent(Task t){if(t.children.isEmpty())return t.done?100.0:0.0;double sum=0;for(Task c:t.children)sum+=exactPercent(c);return sum/t.children.size();}
     private int percent(Task t){return (int)Math.round(100.0*completed(t)/leaves(t));}
     private boolean finished(Task t){return t.permanent?t.done:completed(t)==leaves(t);}
-    private int workCount(List<Task> list){int n=0;for(Task t:list){if(t.working&&!finished(t))n++;n+=workCount(t.children);}return n;}
-    private void clearFinished(Task t){if(finished(t))t.working=false;for(Task c:t.children)clearFinished(c);}
+    private boolean isInWorkList(Task task) {
+        return (task.working || task.waiting) && !finished(task);
+    }
+    private int workCount(List<Task> list){int n=0;for(Task t:list){if(isInWorkList(t))n++;n+=workCount(t.children);}return n;}
+    private void clearFinished(Task t){if(finished(t)){t.working=false;t.waiting=false;}for(Task c:t.children)clearFinished(c);}
     private boolean expandPath(Task t,Task target){if(t==target)return true;for(Task c:t.children)if(expandPath(c,target)){t.expanded=true;return true;}return false;}
     private void workAction(LinearLayout card,String label,Runnable action){TextView b=text(label,14,BLUE);b.setPadding(dp(8),dp(10),dp(8),dp(10));card.addView(b);b.setOnClickListener(v->action.run());}
     private void addWork(Task t,String path,Task root){
-        if(t.working&&!finished(t)){
+        if(isInWorkList(t)){
             LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);card.setPadding(dp(12),dp(10),dp(12),dp(10));card.setBackground(bg(CARD,18));
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(8),0,0);rows.addView(card,lp);
             LinearLayout top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.addView(taskRing(t),new LinearLayout.LayoutParams(dp(47),dp(47)));TextView name=taskName(t,16,"","");name.setPadding(dp(12),0,0,0);top.addView(name,new LinearLayout.LayoutParams(0,-2,1));card.addView(top);
@@ -805,26 +820,37 @@ public final class MainActivity extends Activity {
             workAction(card,"Комментарий / пояснение",()->edit(null,t));
             workAction(card,"Открыть в дереве",()->{active=root;expandPath(root,t);focusId=t.id;save();render();});
             if(t.permanent)workAction(card,"Завершить",()->permanentStatus(t,3));else if(t.children.isEmpty())workAction(card,"Завершить",()->{remember();t.done=true;save();render();});
-            if(t.permanent)workAction(card,"Приостановить",()->permanentStatus(t,2));else workAction(card,"Убрать из работы",()->{remember();t.working=false;save();render();});
+            workAction(card,t.waiting?"Вернуть в работу":"Ожидание",()->setWaiting(t,!t.waiting));
+            if(t.permanent)workAction(card,"Приостановить",()->permanentStatus(t,2));else workAction(card,"Убрать из работы",()->{remember();t.working=false;t.waiting=false;save();render();});
             for(Task c:t.children)workChild(card,c,0);
         }
         for(Task c:t.children)addWork(c,path.isEmpty()?t.name:path+" → "+t.name,root);
     }
     private void workChild(LinearLayout card,Task t,int depth){LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);line.setPadding(dp(Math.min(depth,6)*12),0,0,0);TextView name=taskName(t,14," ▤",t.permanent?" · ∞":" · "+percent(t)+"%");line.addView(name,new LinearLayout.LayoutParams(0,dp(44),1));name.setOnClickListener(v->options(t));if(t.permanent){TextView status=text(t.done?"✓":t.working?"▶":t.paused?"Ⅱ":"○",20,permanentColor(t));line.addView(status,new LinearLayout.LayoutParams(dp(40),dp(44)));status.setOnClickListener(v->statusMenu(t));}else if(t.children.isEmpty()){CheckBox cb=new CheckBox(this);cb.setButtonTintList(android.content.res.ColorStateList.valueOf(BLUE));cb.setChecked(t.done);line.addView(cb);cb.setOnCheckedChangeListener((b,c)->{remember();t.done=c;save();render();});}card.addView(line);for(Task c:t.children)workChild(card,c,depth+1);}
+    private void setWaiting(Task task, boolean waiting) {
+        if (finished(task)) return;
+        remember();
+        task.waiting = waiting;
+        task.working = !waiting;
+        task.paused = false;
+        save();
+        render();
+    }
+
     private void options(Task t){
-        String[] labels={"Добавить подзадачу","Редактировать / комментарий",t.permanent?"Изменить статус":t.working?"Убрать из работы":"Взять в работу","Дублировать","Переместить","Удалить",t.permanent?"Сделать обычной":"Сделать постоянной"};
-        String[] symbols={"+","✎",t.working?"Ⅱ":"▶","▢","✥","","∞"};
-        int[] colors={0xff4ade80,0xfffbbf24,0xff22c55e,BLUE,0xffc084fc,0xffff4545,0xff22c55e};
+        String[] labels={"Добавить подзадачу","Редактировать / комментарий",t.permanent?"Изменить статус":(t.working||t.waiting)?"Убрать из работы":"Взять в работу","Дублировать","Переместить","Удалить",t.permanent?"Сделать обычной":"Сделать постоянной",t.waiting?"Вернуть в работу":"Ожидание"};
+        String[] symbols={"+","✎",t.working?"Ⅱ":"▶","▢","✥","","∞",t.waiting?"▶":"⏳"};
+        int[] colors={0xff4ade80,0xfffbbf24,0xff22c55e,BLUE,0xffc084fc,0xffff4545,0xff22c55e,0xfffbbf24};
         LinearLayout menu=new LinearLayout(this);menu.setOrientation(LinearLayout.VERTICAL);menu.setPadding(dp(16),dp(8),dp(16),dp(12));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(t.name).setView(menu).create();
-        for(int i=0;i<labels.length;i++){final int action=i;if(action==0&&t.permanent||action==6&&!t.children.isEmpty())continue;LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
+        for(int i=0;i<labels.length;i++){final int action=i;if(action==0&&t.permanent||action==6&&!t.children.isEmpty()||action==7&&(t.permanent||finished(t)))continue;LinearLayout line=new LinearLayout(this);line.setGravity(Gravity.CENTER_VERTICAL);
             View icon=new View(this){final android.graphics.Paint p=new android.graphics.Paint(3);
                 @Override protected void onDraw(android.graphics.Canvas c){c.save();c.translate(getWidth()/2f,getHeight()/2f);c.scale(dp(22)/24f,dp(22)/24f);p.setColor(colors[action]);p.setStrokeWidth(1.8f);p.setStrokeCap(android.graphics.Paint.Cap.ROUND);p.setStrokeJoin(android.graphics.Paint.Join.ROUND);p.setStyle(android.graphics.Paint.Style.STROKE);
                     if(action==3){c.drawRoundRect(-9,-4,4,9,3,3,p);c.drawLine(-4,-7,-4,-9,p);c.drawRoundRect(-4,-10,9,3,3,3,p);}
                     else if(action==5){c.drawLine(-9,-6,9,-6,p);c.drawLine(-3,-9,3,-9,p);c.drawLine(-3,-9,-3,-6,p);c.drawLine(3,-9,3,-6,p);c.drawRoundRect(-7,-6,7,10,2,2,p);c.drawLine(-2,-2,-2,6,p);c.drawLine(2,-2,2,6,p);}
                     else{p.setStyle(android.graphics.Paint.Style.FILL);p.setTextSize(24);p.setTextAlign(android.graphics.Paint.Align.CENTER);c.drawText(symbols[action],0,-(p.ascent()+p.descent())/2,p);}c.restore();}
             };line.addView(icon,new LinearLayout.LayoutParams(dp(36),dp(48)));TextView label=text(labels[i],16,WHITE);line.addView(label,new LinearLayout.LayoutParams(0,dp(52),1));menu.addView(line);
-            line.setOnClickListener(v->{dialog.dismiss();switch(action){case 0:edit(t,null);break;case 1:edit(null,t);break;case 2:if(t.permanent){statusMenu(t);break;}if(!t.working&&finished(t)){Toast.makeText(this,"Задача уже выполнена",Toast.LENGTH_SHORT).show();return;}remember();t.working=!t.working;save();render();break;case 3:duplicate(t);break;case 4:move(t);break;case 5:delete(t);break;case 6:togglePermanent(t);break;}});
+            line.setOnClickListener(v->{dialog.dismiss();switch(action){case 0:edit(t,null);break;case 1:edit(null,t);break;case 2:if(t.permanent){statusMenu(t);break;}if(!t.working&&finished(t)){Toast.makeText(this,"Задача уже выполнена",Toast.LENGTH_SHORT).show();return;}remember();t.working=!(t.working||t.waiting);t.waiting=false;save();render();break;case 3:duplicate(t);break;case 4:move(t);break;case 5:delete(t);break;case 6:togglePermanent(t);break;case 7:setWaiting(t,!t.waiting);break;}});
         }dialog.show();
     }
     private void edit(Task parent,Task editing){if(parent!=null&&parent.permanent)return;EditText input=new EditText(this);input.setSingleLine(false);input.setTextColor(WHITE);input.setHintTextColor(GRAY);input.setHint("Название задачи");if(editing!=null)input.setText(editing.name);
@@ -901,8 +927,8 @@ public final class MainActivity extends Activity {
             }).show();
     }
     private void collect(List<Task> list,List<Task> out,List<String> names,Task moving,int depth){for(Task t:list){if(contains(moving,t)||t.permanent)continue;out.add(t);StringBuilder indent=new StringBuilder();for(int n=0;n<Math.min(8,depth);n++)indent.append("  ");names.add(indent.toString()+t.name);collect(t.children,out,names,moving,depth+1);}}
-    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);if(!t.cloudTaskId.isEmpty())o.put("cloudTaskId",t.cloudTaskId);if(t.receivedVersion>0)o.put("receivedVersion",t.receivedVersion);if(!t.exportedTaskId.isEmpty())o.put("exportedTaskId",t.exportedTaskId);if(!t.testSheetId.isEmpty())o.put("testSheetId",t.testSheetId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
-    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.cloudTaskId=o.optString("cloudTaskId","");t.receivedVersion=o.optInt("receivedVersion",0);t.exportedTaskId=o.optString("exportedTaskId","");t.testSheetId=o.optString("testSheetId","");t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
+    private JSONObject toJson(Task t)throws Exception{JSONObject o=new JSONObject();o.put("id",t.id);o.put("projectId",t.projectId);if(!t.cloudTaskId.isEmpty())o.put("cloudTaskId",t.cloudTaskId);if(t.receivedVersion>0)o.put("receivedVersion",t.receivedVersion);if(!t.exportedTaskId.isEmpty())o.put("exportedTaskId",t.exportedTaskId);if(!t.testSheetId.isEmpty())o.put("testSheetId",t.testSheetId);o.put("name",t.name);o.put("comment",t.comment);o.put("done",t.done);o.put("working",t.working);o.put("waiting",t.waiting);o.put("permanent",t.permanent);o.put("paused",t.paused);o.put("expanded",t.expanded);JSONArray a=new JSONArray();for(Task c:t.children)a.put(toJson(c));o.put("children",a);return o;}
+    private Task fromJson(JSONObject o)throws Exception{Task t=new Task(o.getLong("id"),o.getString("name"));t.projectId=o.optString("projectId",DEFAULT_PROJECT);t.cloudTaskId=o.optString("cloudTaskId","");t.receivedVersion=o.optInt("receivedVersion",0);t.exportedTaskId=o.optString("exportedTaskId","");t.testSheetId=o.optString("testSheetId","");t.comment=o.optString("comment","");t.done=o.optBoolean("done");t.working=o.optBoolean("working",false);t.waiting=o.optBoolean("waiting",false);t.permanent=o.optBoolean("permanent",false);t.paused=o.optBoolean("paused",false);t.expanded=o.optBoolean("expanded",true);nextId=Math.max(nextId,t.id+1);JSONArray a=o.optJSONArray("children");if(a!=null)for(int i=0;i<a.length();i++)t.children.add(fromJson(a.getJSONObject(i)));return t;}
     private View historyArrow(boolean forward){
         boolean enabled=!(forward?redo:undo).isEmpty();
         View v=new View(this){
@@ -1014,6 +1040,7 @@ public final class MainActivity extends Activity {
         if (retainStatus) {
             copy.done = source.done;
             copy.working = source.working;
+            copy.waiting = source.waiting;
             copy.paused = source.paused;
         }
         for (Task child : source.children) copy.children.add(copyTask(child, retainStatus));
