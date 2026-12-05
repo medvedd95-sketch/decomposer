@@ -1029,14 +1029,100 @@ final class SheetsConnection {
             new JSONObject().put("developerMetadata", marker));
     }
 
+    // Materialize queued ChatGPT changes atomically before pulling them.
+    private JSONArray[] applyPendingOperations(String token, JSONArray[] data)
+        throws IOException, org.json.JSONException {
+        java.util.Map<String, JSONArray> tasks = previewIndex(data[1]);
+        previewIndex(data[2]);
+        JSONArray requests = new JSONArray();
+        JSONArray added = new JSONArray();
+        for (int i = 0; i < data[2].length(); i++) {
+            JSONArray op = data[2].getJSONArray(i);
+            if ("Применена".equals(op.optString(7))) continue;
+            if (!"Ожидает".equals(op.optString(7)) || !"ChatGPT".equals(op.optString(6)))
+                throw new IllegalArgumentException("Неизвестная операция в журнале.");
+            String id = op.getString(1);
+            java.util.UUID.fromString(id);
+            JSONObject fields = new JSONObject(op.getString(4));
+            JSONArray old = tasks.get(id);
+            String timestamp = op.getString(5);
+            if ("Создание".equals(op.optString(2))) {
+                if (old != null || op.getInt(3) != 0)
+                    throw new IllegalArgumentException("Конфликт создания задачи: " + id);
+                String parentId = fields.getString("parentId");
+                JSONArray parent = tasks.get(parentId);
+                if (parent == null || parent.optBoolean(12) || !"Обычная".equals(parent.optString(5))
+                    || !parent.getString(1).equals(fields.getString("treeId"))
+                    || !fields.optString("projectId").isEmpty() || fields.getString("name").trim().isEmpty()
+                    || !"Обычная".equals(fields.getString("type"))
+                    || !"Не начата".equals(fields.getString("status")))
+                    throw new IllegalArgumentException("Некорректная новая подзадача: " + fields.optString("name"));
+                int order = fields.getInt("order");
+                for (JSONArray peer : tasks.values()) {
+                    if (!peer.optBoolean(12) && parentId.equals(peer.optString(2)) && peer.optInt(7) == order)
+                        throw new IllegalArgumentException("Конфликт порядка: " + fields.optString("name"));
+                }
+                JSONArray row = new JSONArray().put(id).put(fields.getString("treeId")).put(parentId)
+                    .put(fields.getString("name")).put(fields.optString("comment",""))
+                    .put("Обычная").put("Не начата").put(order).put(0).put(timestamp)
+                    .put(timestamp).put(1).put(false).put("").put("ChatGPT").put("");
+                added.put(row);
+                tasks.put(id,row);
+            } else if ("Редактирование".equals(op.optString(2))) {
+                if (old == null || old.getInt(11) != op.getInt(3))
+                    throw new IllegalArgumentException("Конфликт версии входящей операции: " + id);
+                JSONObject before = fields.getJSONObject("before");
+                JSONObject after = fields.getJSONObject("after");
+                JSONObject actual = taskFields(old);
+                for (String field : TASK_FIELDS) {
+                    if (!actual.optString(field).equals(before.optString(field))
+                        || (!"name".equals(field) && !"comment".equals(field)
+                            && !before.optString(field).equals(after.optString(field))))
+                        throw new IllegalArgumentException("Конфликт входящей правки: " + old.optString(3));
+                }
+                boolean deleting = fields.optBoolean("deletedAfter", false);
+                if (old.optBoolean(12) != fields.optBoolean("deletedBefore", false)
+                    || after.optString("name").trim().isEmpty())
+                    throw new IllegalArgumentException("Конфликт состояния задачи: " + old.optString(3));
+                if (deleting) {
+                    for (JSONArray child : tasks.values())
+                        if (!child.optBoolean(12) && id.equals(child.optString(2)))
+                            throw new IllegalArgumentException("Сначала обработайте удаление дочерних задач.");
+                }
+                int rowIndex = -1;
+                for (int j=0;j<data[1].length();j++)
+                    if (id.equals(data[1].getJSONArray(j).optString(0))) { rowIndex=j+1; break; }
+                if (rowIndex < 0) throw new IllegalArgumentException("Правка новой задачи требует отдельной синхронизации.");
+                JSONArray next = new JSONArray(old.toString());
+                next.put(3,after.getString("name")).put(4,after.getString("comment"))
+                    .put(10,timestamp).put(11,op.getInt(3)+1).put(12,deleting)
+                    .put(13,deleting ? timestamp : "").put(14,"ChatGPT");
+                JSONArray cells = new JSONArray();
+                for(int j=1;j<16;j++) cells.put(next.isNull(j)?"":next.get(j));
+                requests.put(taskCellUpdate(rowIndex,1,cells));
+                tasks.put(id,next);
+            } else throw new IllegalArgumentException("Неподдерживаемая входящая операция: " + op.optString(2));
+            requests.put(workingOperationMarker(java.util.UUID.fromString(op.getString(0))));
+            requests.put(new JSONObject().put("updateCells",new JSONObject()
+                .put("start",new JSONObject().put("sheetId",102).put("rowIndex",i+1).put("columnIndex",7))
+                .put("rows",cellRows(new JSONArray().put(new JSONArray().put("Применена"))))
+                .put("fields","userEnteredValue")));
+        }
+        if (requests.length()==0) return data;
+        if (added.length()>0) requests.put(appendInitialRows(101,added));
+        requestJson(API+SHEET_ID+":batchUpdate",token,new JSONObject().put("requests",requests));
+        return readWorkingRows(token);
+    }
+
     private void pullWorkingTasks(String token, java.util.Map<String, Integer> received) {
         try {
-            JSONArray[] data = readWorkingRows(token);
+            JSONArray[] data = applyPendingOperations(token, readWorkingRows(token));
             java.util.Map<String, JSONArray> cloud = previewIndex(data[1]);
             previewIndex(data[2]);
             java.util.Map<String, java.util.List<JSONArray>> operations = new java.util.LinkedHashMap<>();
             java.util.Map<String, Integer> latestVersions = new java.util.HashMap<>();
             java.util.Map<String, JSONArray> creationOps = new java.util.LinkedHashMap<>();
+            java.util.Map<String, JSONArray> deletions = new java.util.LinkedHashMap<>();
             for (int i = 0; i < data[2].length(); i++) {
                 JSONArray op = data[2].getJSONArray(i);
                 if (!"Применена".equals(op.optString(7))) continue;
@@ -1049,6 +1135,15 @@ final class SheetsConnection {
                         throw new IllegalArgumentException("В журнале повторяется создание задачи.");
                     }
                     continue;
+                }
+                if ("Редактирование".equals(op.optString(2)) && new JSONObject(op.getString(4)).optBoolean("deletedAfter")) {
+                    JSONArray row = cloud.get(id);
+                    if (row != null && row.optBoolean(12) && row.optInt(11) == version) {
+                        deletions.put(id, op);
+                        creationOps.remove(id);
+                        operations.remove(id);
+                        continue;
+                    }
                 }
                 if (!"Редактирование".equals(op.optString(2))) {
                     throw new IllegalArgumentException("Журнал содержит неподдерживаемое изменение структуры.");
@@ -1113,7 +1208,7 @@ final class SheetsConnection {
                 JSONObject expected = new JSONObject(entry.getValue().getString(4));
                 JSONObject actual = taskFields(task);
                 for (String field : TASK_FIELDS) {
-                    if (!actual.getString(field).equals(expected.getString(field))) {
+                    if ((!field.equals("progress") || expected.has(field)) && !actual.getString(field).equals(expected.getString(field))) {
                         throw new IllegalArgumentException("Новая подзадача расходится с журналом.");
                     }
                 }
@@ -1125,7 +1220,8 @@ final class SheetsConnection {
                     applyingWorkingPull = true;
                     String summary;
                     try {
-                        summary = activity.applyWorkingChanges(operations, cloud, creations);
+                        String deletionConflict = activity.applyExternalDeletions(deletions, cloud);
+                        summary = deletionConflict == null ? activity.applyWorkingChanges(operations, cloud, creations) : deletionConflict;
                     } finally {
                         applyingWorkingPull = false;
                     }

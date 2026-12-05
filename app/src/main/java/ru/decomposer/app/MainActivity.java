@@ -183,6 +183,54 @@ public final class MainActivity extends Activity {
             && !testProjects.contains(id) && !name.startsWith("Тестовый импорт: ");
     }
 
+    String applyExternalDeletions(Map<String, JSONArray> deletions, Map<String, JSONArray> cloud)
+        throws org.json.JSONException {
+        Map<String, Task> local = workingTasksById();
+        JSONArray rows = workingPreviewRows().getJSONArray(1);
+        Map<String, JSONArray> localRows = new HashMap<>();
+        for (int i=0;i<rows.length();i++) {
+            JSONArray row=rows.getJSONArray(i);
+            localRows.put(row.getString(0),row);
+        }
+        for (Map.Entry<String, JSONArray> entry : deletions.entrySet()) {
+            String id=entry.getKey();
+            Task task=local.get(id);
+            if (task==null) {
+                if (!locallyDeleted.containsKey(id))
+                    return "Конфликты: отсутствует удаляемая задача " + cloud.get(id).optString(3);
+                continue;
+            }
+            JSONObject before=new JSONObject(entry.getValue().getString(4)).getJSONObject("before");
+            JSONArray row=localRows.get(id);
+            String[] keys={"treeId","parentId","name","comment","type","status","order","projectId"};
+            int[] cols={1,2,3,4,5,6,7,15};
+            for(int j=0;j<keys.length;j++)
+                if (!before.optString(keys[j]).equals(row.optString(cols[j])))
+                    return "Конфликты: локально изменена удаляемая задача " + task.name;
+            for (Task child:task.children) {
+                String childId=null;
+                for (Map.Entry<String, Task> pair : local.entrySet())
+                    if (pair.getValue()==child) { childId=pair.getKey(); break; }
+                if (!deletions.containsKey(childId))
+                    return "Конфликты: у удаляемой задачи есть локальные подзадачи " + task.name;
+            }
+        }
+        if (!deletions.isEmpty()) {
+            remember();
+            for (Map.Entry<String, JSONArray> entry : deletions.entrySet()) {
+                Task task=local.get(entry.getKey());
+                if(task!=null) {
+                    if(active==task) active=null;
+                    remove(task,roots);
+                }
+                locallyDeleted.put(entry.getKey(),entry.getValue().getInt(3)+1);
+            }
+            save();
+            render();
+        }
+        return null;
+    }
+
     String applyWorkingChanges(Map<String, List<JSONArray>> operations, Map<String, JSONArray> cloud,
                                List<JSONArray> creations)
         throws org.json.JSONException {
