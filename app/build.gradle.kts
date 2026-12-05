@@ -1,6 +1,6 @@
 plugins { id("com.android.application") }
 android { namespace = "ru.decomposer.app"; compileSdk = 35
- defaultConfig { applicationId = "ru.decomposer.app"; minSdk = 26; targetSdk = 35; versionCode = 32; versionName = "0.32" }
+ defaultConfig { applicationId = "ru.decomposer.app"; minSdk = 26; targetSdk = 35; versionCode = 33; versionName = "0.33" }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
 dependencies {
