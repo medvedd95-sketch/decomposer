@@ -317,6 +317,7 @@ public final class MainActivity extends Activity {
                 child.cloudTaskId = id;
                 child.projectId = tree.projectId;
                 child.comment = row.optString(4, "");
+                child.working = "В работе".equals(row.optString(6));
                 child.receivedVersion = 1;
                 parent.children.add(child);
                 parent.expanded = true;
