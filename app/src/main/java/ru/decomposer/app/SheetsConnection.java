@@ -1030,6 +1030,10 @@ final class SheetsConnection {
     }
 
     // Materialize queued ChatGPT changes atomically before pulling them.
+    private static boolean supportedNewTaskStatus(String status) {
+        return "Не начата".equals(status) || "В работе".equals(status);
+    }
+
     private JSONArray[] applyPendingOperations(String token, JSONArray[] data)
         throws IOException, org.json.JSONException {
         java.util.Map<String, JSONArray> tasks = previewIndex(data[1]);
@@ -1055,7 +1059,7 @@ final class SheetsConnection {
                     || !parent.getString(1).equals(fields.getString("treeId"))
                     || !fields.optString("projectId").isEmpty() || fields.getString("name").trim().isEmpty()
                     || !"Обычная".equals(fields.getString("type"))
-                    || !"Не начата".equals(fields.getString("status")))
+                    || !supportedNewTaskStatus(fields.getString("status")))
                     throw new IllegalArgumentException("Некорректная новая подзадача: " + fields.optString("name"));
                 int order = fields.getInt("order");
                 for (JSONArray peer : tasks.values()) {
@@ -1064,7 +1068,7 @@ final class SheetsConnection {
                 }
                 JSONArray row = new JSONArray().put(id).put(fields.getString("treeId")).put(parentId)
                     .put(fields.getString("name")).put(fields.optString("comment",""))
-                    .put("Обычная").put("Не начата").put(order).put(0).put(timestamp)
+                    .put("Обычная").put(fields.getString("status")).put(order).put(0).put(timestamp)
                     .put(timestamp).put(1).put(false).put("").put("ChatGPT").put("");
                 added.put(row);
                 tasks.put(id,row);
@@ -1197,7 +1201,7 @@ final class SheetsConnection {
                     || task.optInt(11, -1) != 1 || task.optBoolean(12, true)
                     || !"ChatGPT".equals(task.optString(14)) || task.optString(2).isEmpty()
                     || task.optString(3).trim().isEmpty() || !task.optString(15, "").isEmpty()
-                    || !"Обычная".equals(task.optString(5)) || !"Не начата".equals(task.optString(6))
+                    || !"Обычная".equals(task.optString(5)) || !supportedNewTaskStatus(task.optString(6))
                     || task.optInt(8, -1) != 0) {
                     throw new IllegalArgumentException("Новая подзадача не совпадает с поддерживаемым форматом.");
                 }
